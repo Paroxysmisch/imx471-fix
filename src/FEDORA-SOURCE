@@ -1,0 +1,55 @@
+# Provenance of src/ipu7. Written by scripts/fetch-source.sh.
+srpm:            kernel-7.3.8-200.fc44.src.rpm
+srpm_sha256:     b124ae51729c6c0b1490891c764ac6ddd5ae0de5e9ca5a8e290be08fde6c3b67
+srpm_signature:  verified with rpm -K (digests signatures OK)
+tarball:         linux-7.3.8.tar.xz
+tarball_sha256:  49a7220d17a20fba37d4c039ffc7b126bbf2418c46b9a0e4f08133cdaae2223d
+directory:       drivers/staging/media/ipu7
+fedora_patches:
+  - patch-7.3-redhat.patch: applied (0 file(s) under drivers/staging/media/ipu7 changed)
+  - linux-kernel-test.patch: skipped by ApplyOptionalPatch (0 lines)
+files:
+  - Kconfig
+  - Makefile
+  - TODO
+  - abi/ipu7_fw_boot_abi.h
+  - abi/ipu7_fw_common_abi.h
+  - abi/ipu7_fw_config_abi.h
+  - abi/ipu7_fw_insys_config_abi.h
+  - abi/ipu7_fw_isys_abi.h
+  - abi/ipu7_fw_msg_abi.h
+  - abi/ipu7_fw_psys_config_abi.h
+  - abi/ipu7_fw_syscom_abi.h
+  - ipu7-boot.c
+  - ipu7-boot.h
+  - ipu7-bus.c
+  - ipu7-bus.h
+  - ipu7-buttress-regs.h
+  - ipu7-buttress.c
+  - ipu7-buttress.h
+  - ipu7-cpd.c
+  - ipu7-cpd.h
+  - ipu7-dma.c
+  - ipu7-dma.h
+  - ipu7-fw-isys.c
+  - ipu7-fw-isys.h
+  - ipu7-isys-csi-phy.c
+  - ipu7-isys-csi-phy.h
+  - ipu7-isys-csi2-regs.h
+  - ipu7-isys-csi2.c
+  - ipu7-isys-csi2.h
+  - ipu7-isys-queue.c
+  - ipu7-isys-queue.h
+  - ipu7-isys-subdev.c
+  - ipu7-isys-subdev.h
+  - ipu7-isys-video.c
+  - ipu7-isys-video.h
+  - ipu7-isys.c
+  - ipu7-isys.h
+  - ipu7-mmu.c
+  - ipu7-mmu.h
+  - ipu7-platform-regs.h
+  - ipu7-syscom.c
+  - ipu7-syscom.h
+  - ipu7.c
+  - ipu7.h
