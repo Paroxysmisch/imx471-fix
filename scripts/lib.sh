@@ -17,6 +17,7 @@ UDEV_RULE="$PROJECT_ROOT/$UDEV_RULE_REL"
 TUNING_FILE="$PROJECT_ROOT/$TUNING_FILE_REL"
 DKMS_CONF="$PROJECT_ROOT/dkms/dkms.conf"
 DEPMOD_CONF_SRC="$PROJECT_ROOT/dkms/depmod.conf"
+DRACUT_CONF_SRC="$PROJECT_ROOT/dkms/dracut.conf"
 FEDORA_SOURCE_RECORD="$PROJECT_ROOT/src/FEDORA-SOURCE"
 
 # Line separating our provenance note from the verbatim upstream patch.
@@ -101,6 +102,20 @@ EOF
     done
 }
 
+render_dracut_conf() {
+    local m names=""
+    for m in "${DKMS_MODULES[@]}"; do names+=" ${m//-/_}"; done
+    cat <<EOF
+# Generated from config.env by scripts/render.sh. Do not edit by hand.
+# Installed as $DRACUT_CONF by $DKMS_NAME (imx471-fix).
+# dracut's kernel-modules-extra copies modules named in depmod.d "override"
+# lines into the initramfs. The IPU7 driver does not declare its firmware, so
+# there it probes before the root filesystem (and /lib/firmware) is mounted
+# and fails with -ENOENT. Keep it out; it loads from the root fs as before.
+omit_drivers+="$names "
+EOF
+}
+
 render_udev_rule() {
     cat <<EOF
 # Generated from config.env by scripts/render.sh. Do not edit by hand.
@@ -114,6 +129,7 @@ check_rendered() {
     local ok=1
     diff -u "$DKMS_CONF" <(render_dkms_conf) >&2 || ok=0
     diff -u "$DEPMOD_CONF_SRC" <(render_depmod_conf) >&2 || ok=0
+    diff -u "$DRACUT_CONF_SRC" <(render_dracut_conf) >&2 || ok=0
     diff -u "$UDEV_RULE" <(render_udev_rule) >&2 || ok=0
     [[ $ok -eq 1 ]] || die "generated files are out of date with config.env; run scripts/render.sh"
 }

@@ -27,7 +27,7 @@ STEPS=()
 
 # --- sanity checks on the repository ---------------------------------------
 [[ -f $SRC_DIR/Makefile ]] || die "$SRC_DIR_REL is missing; run scripts/fetch-source.sh and scripts/apply-patch.sh"
-for f in "$DKMS_CONF" "$DEPMOD_CONF_SRC" "$UDEV_RULE" "$TUNING_FILE"; do
+for f in "$DKMS_CONF" "$DEPMOD_CONF_SRC" "$DRACUT_CONF_SRC" "$UDEV_RULE" "$TUNING_FILE"; do
     [[ -f $f ]] || die "missing $f"
 done
 check_rendered
@@ -62,8 +62,14 @@ if [[ $DO_DKMS -eq 1 ]]; then
     # dkms.service (autoinstall at boot) is a fallback; report, don't change.
     info "dkms.service (boot-time autoinstall fallback): $(systemctl is-enabled dkms.service 2>/dev/null || true)"
 
+    # The dracut snippet must be in place before dkms install, whose
+    # post_transaction regenerates every initramfs.
+    info "installing dracut snippet $DRACUT_CONF (keeps the IPU7 modules out of the initramfs)"
+    install -D -m 0644 "$DRACUT_CONF_SRC" "$DRACUT_CONF"
+    relabel "$DRACUT_CONF"
     info "installing depmod override $DEPMOD_CONF"
     install -D -m 0644 "$DEPMOD_CONF_SRC" "$DEPMOD_CONF"
+    relabel "$DEPMOD_CONF"
 
     # Start from a clean slate so a re-run picks up source changes, and so an
     # older version (from before a DKMS_VERSION bump) does not linger.
@@ -107,6 +113,26 @@ if [[ $DO_DKMS -eq 1 ]]; then
         printf '  %-18s -> %s\n' "${m//-/_}" "$path"
     done
     dkms status "$DKMS_NAME"
+
+    # The modules must not be in the initramfs: there the firmware is missing
+    # and the probe fails for good. Check every initramfs dkms may have built.
+    require_cmd lsinitrd dracut
+    for img in /boot/initramfs-*.img; do
+        k=${img#/boot/initramfs-}
+        k=${k%.img}
+        if [[ ! -d /lib/modules/$k ]] || ! kernel_matches_dkms_regex "$k"; then
+            continue
+        fi
+        # Capture first: with pipefail, `lsinitrd | grep -q` can fail on SIGPIPE.
+        if grep -qE '/intel-ipu7(-isys)?\.ko' <<<"$(lsinitrd "$img")"; then
+            info "regenerating $img (it still contains the IPU7 modules)"
+            dracut --force --kver "$k"
+            if grep -qE '/intel-ipu7(-isys)?\.ko' <<<"$(lsinitrd "$img")"; then
+                die "$img still contains intel-ipu7 after regeneration; check $DRACUT_CONF"
+            fi
+        fi
+        info "$img: IPU7 modules not included (OK)"
+    done
 
     # Secure Boot
     if command -v mokutil >/dev/null && mokutil --sb-state 2>/dev/null | grep -q 'SecureBoot enabled'; then

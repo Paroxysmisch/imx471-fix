@@ -3,8 +3,9 @@
 # Run as root:  sudo ./uninstall.sh
 #
 # Removes the DKMS package (every version, every kernel), its source in
-# /usr/src, the depmod override, the udev rule and the tuning file, then
-# re-runs depmod for every installed kernel. Packages pulled in by install.sh
+# /usr/src, the depmod override, the dracut snippet, the udev rule and the
+# tuning file, then re-runs depmod and regenerates the initramfs for every
+# installed kernel. Packages pulled in by install.sh
 # (dkms, kernel-devel, v4l-utils) are left installed. Safe to run more than once.
 set -euo pipefail
 # shellcheck source=scripts/lib.sh
@@ -47,7 +48,7 @@ for k in /lib/modules/*/; do
 done
 
 # --- files -------------------------------------------------------------------------
-for f in "$DEPMOD_CONF" "$UDEV_RULE_DEST" "$TUNING_FILE_DEST"; do
+for f in "$DEPMOD_CONF" "$DRACUT_CONF" "$UDEV_RULE_DEST" "$TUNING_FILE_DEST"; do
     if [[ -e $f ]]; then
         info "removing $f"
         rm -f "$f"
@@ -69,6 +70,12 @@ for k in /lib/modules/*/; do
 done
 if command -v udevadm >/dev/null; then
     udevadm control --reload-rules
+fi
+# Rebuild every initramfs without our depmod/dracut config (dracut copies
+# /etc/depmod.d into the image).
+if command -v dracut >/dev/null; then
+    info "dracut --regenerate-all --force"
+    dracut --regenerate-all --force
 fi
 
 # --- verify -------------------------------------------------------------------------

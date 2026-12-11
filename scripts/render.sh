@@ -2,6 +2,7 @@
 # Regenerate the files derived from config.env:
 #   dkms/dkms.conf                 DKMS package definition
 #   dkms/depmod.conf               depmod override giving extra/ priority
+#   dkms/dracut.conf               keeps those modules out of the initramfs
 #   udev/99-imx471-camera.rules    sensor controls applied at boot
 # Commit the results. scripts/lint.sh and install.sh refuse stale copies.
 #
@@ -29,5 +30,6 @@ write_if_changed() {
 
 render_dkms_conf | write_if_changed "$DKMS_CONF"
 render_depmod_conf | write_if_changed "$DEPMOD_CONF_SRC"
+render_dracut_conf | write_if_changed "$DRACUT_CONF_SRC"
 render_udev_rule | write_if_changed "$UDEV_RULE"
 check_rendered
