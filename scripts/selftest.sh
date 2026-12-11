@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Pre-install checks that run as a normal user (no root, no system changes).
 #
-# Usage: scripts/selftest.sh [--camera] [KERNEL_RELEASE]
-#   --camera   also open the camera with `cam` to check the tuning file loads
-#              (briefly turns the camera on; close camera apps first)
+# Usage: scripts/selftest.sh [--camera] [--initramfs] [KERNEL_RELEASE]
+#   --camera     also open the camera with `cam` to check the tuning file loads
+#                (briefly turns the camera on; close camera apps first)
+#   --initramfs  also build a scratch initramfs as your user (about a minute)
+#                and check the IPU7 modules are not in it
 #
 # Checks:
 #   1. stored patch body matches its SHA-256; src/ipu7 has it applied
@@ -16,6 +18,8 @@
 #      MAKE[0] line builds both modules in a DKMS-like directory layout
 #   8. if dkms is installed: real `dkms add`/`dkms build` in scratch trees
 #      (no root needed), and BUILD_EXCLUSIVE refuses a 7.4 kernel
+#   9. (--initramfs) with the system's dracut/depmod config plus
+#      dkms/dracut.conf, dracut leaves intel-ipu7(-isys) out of the initramfs
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
@@ -27,11 +31,13 @@ require_cmd modinfo kmod
 require_cmd udevadm systemd-udev
 
 CAMERA=0
+INITRAMFS=0
 KREL=""
 for a in "$@"; do
     case $a in
         --camera) CAMERA=1 ;;
-        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+        --initramfs) INITRAMFS=1 ;;
+        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
         -*) die "unknown option $a" ;;
         *) KREL=$a ;;
     esac
@@ -167,5 +173,33 @@ if command -v dkms >/dev/null && [[ -f /lib/modules/$KREL/build/Makefile ]]; the
     fi
 else
     skip "dkms not installed (install.sh installs it)"
+fi
+
+info "9. initramfs contents"
+if [[ $INITRAMFS -eq 1 ]]; then
+    require_cmd dracut dracut
+    require_cmd lsinitrd dracut
+    # System config (/etc/dracut.conf.d) plus our snippet, as after install.sh.
+    confdir="$TMP/dracut.conf.d"
+    mkdir -p "$confdir"
+    if compgen -G '/etc/dracut.conf.d/*.conf' >/dev/null; then
+        cp /etc/dracut.conf.d/*.conf "$confdir/"
+    fi
+    cp "$DRACUT_CONF_SRC" "$confdir/$(basename -- "$DRACUT_CONF")"
+    if ! dracut --confdir "$confdir" --kver "$KREL" --tmpdir "$TMP" --force "$TMP/initramfs.img" >"$TMP/dracut.log" 2>&1; then
+        tail -20 "$TMP/dracut.log"
+        die "dracut failed"
+    fi
+    listing=$(lsinitrd "$TMP/initramfs.img")
+    if grep -E '/intel-ipu7(-isys)?\.ko' <<<"$listing"; then
+        die "the IPU7 modules are in the initramfs despite $DRACUT_CONF_SRC"
+    fi
+    if compgen -G "/lib/modules/$KREL/extra/intel-ipu7*.ko*" >/dev/null && [[ -f $DEPMOD_CONF ]]; then
+        pass "IPU7 modules left out of the initramfs (DKMS copies and depmod override are installed, so this is a real test)"
+    else
+        pass "IPU7 modules left out of the initramfs (DKMS not installed yet, so this is only a weak test)"
+    fi
+else
+    skip "pass --initramfs to build a scratch initramfs (about a minute)"
 fi
 info "selftest finished"
