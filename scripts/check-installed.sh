@@ -137,6 +137,28 @@ if [[ -e $shipped ]]; then
     note "Fedora's libcamera now ships $shipped; ours in /etc overrides it. Consider removing ours (README: 'When to remove')."
 fi
 
+info "6b. apps holding the raw IPU7 video nodes"
+# libcamera (inside WirePlumber) needs /dev/video0. An app that opens the raw
+# "ipu7" nodes through V4L2 (Zen without the PipeWire pref, Cheese without
+# pw-v4l2) gets no picture and makes the camera "busy" for everyone else.
+hogs=""
+for fd in /proc/[0-9]*/fd/*; do
+    target=$(readlink "$fd" 2>/dev/null) || continue
+    [[ $target == /dev/video* ]] || continue
+    pid=${fd#/proc/}
+    pid=${pid%%/*}
+    comm=$(cat "/proc/$pid/comm" 2>/dev/null || echo "?")
+    case $comm in wireplumber|pipewire) continue ;; esac
+    hogs+="$pid ($comm) holds $target"$'\n'
+done
+hogs=$(sort -u <<<"$hogs" | sed '/^$/d')
+if [[ -z $hogs ]]; then
+    pass "no app other than PipeWire/WirePlumber holds /dev/video*"
+else
+    while IFS= read -r line; do note "$line"; done <<<"$hogs"
+    note "If the camera is 'busy' elsewhere, quit these. Browsers: scripts/browser-pipewire.sh; Cheese: scripts/cheese-pw-v4l2.sh"
+fi
+
 info "7. capture (cam -c 1 --capture=60)"
 if [[ $CAMERA -eq 1 ]]; then
     require_cmd cam libcamera-tools

@@ -166,6 +166,8 @@ scripts/selftest.sh        checks without root (--camera: use camera, --initramf
 scripts/check-installed.sh post-reboot checklist (--camera: 60-frame capture)
 scripts/stale-lines-test.sh raw-capture test for stale cache lines (the dashes)
 scripts/gpu-lines-test.sh  test for libcamera's GPU-debayer line artefacts (known issue)
+scripts/browser-pipewire.sh  make Zen/Firefox profiles use the PipeWire camera (--undo)
+scripts/cheese-pw-v4l2.sh  per-user Cheese launcher that runs it under pw-v4l2 (--undo)
 scripts/lint.sh            shellcheck everything + generated-file check
 work/                      downloads, extracted trees, builds (git-ignored)
 ```
@@ -315,6 +317,42 @@ partial removal, delete only the relevant file and keep the rest.
   cam -l 2>&1 | grep -i 'sensor helper'   # the "Failed to create camera sensor helper for imx471" warning disappears
   ```
   `scripts/check-installed.sh` also reports when Fedora ships an `imx471.yaml`.
+
+## Other apps: browsers and Cheese
+The IPU7 exposes 32 raw capture nodes, `/dev/video0`–`/dev/video31`, all
+named "ipu7". On their own they give no usable picture: they output raw Bayer
+data and need the media pipeline set up first, which is what libcamera does.
+The working camera is the PipeWire source **"Built-in Front Camera"**
+(libcamera, running inside WirePlumber). Apps that open `/dev/video*` directly
+through V4L2 list "ipu7" devices that don't work. **While they hold
+`/dev/video0`, libcamera can't start, so the camera breaks for every other app
+too.** WirePlumber's log then says
+`/dev/video0: Unable to request 4 buffers: Device or resource busy`, and
+`scripts/check-installed.sh` (step 6b) lists the culprit.
+
+| App | Camera access | Status (tested 2026-12-11) |
+|-----|---------------|----------------------------|
+| Snapshot (Camera) | PipeWire | works |
+| Firefox 162 (Fedora RPM) | PipeWire (Fedora sets `media.webrtc.camera.allow-pipewire=true`) | works: 1280×720, ~28 fps |
+| Zen 1.26b (tarball) | V4L2 by default: broken, and blocks the camera | works after `scripts/browser-pipewire.sh` (~28 fps) |
+| Cheese (Fedora RPM) | V4L2 (GStreamer `v4l2src`) | works under `pw-v4l2` (package `pipewire-v4l2`): use `scripts/cheese-pw-v4l2.sh` |
+| Cheese (Flathub) | V4L2 inside the sandbox; can't use `pw-v4l2` | doesn't work; hidden by the launcher above. Remove with `flatpak uninstall org.gnome.Cheese` if you like |
+
+- `scripts/browser-pipewire.sh` adds
+  `user_pref("media.webrtc.camera.allow-pipewire", true);` to `user.js` in
+  every Zen/Firefox profile it finds (roots listed in `config.env`), so restart
+  the browser afterwards. `--undo` removes its lines but doesn't restore a
+  value it replaced. The first time a browser uses the camera, the desktop may
+  ask for permission (camera portal).
+- `scripts/cheese-pw-v4l2.sh` writes
+  `~/.local/share/applications/org.gnome.Cheese.desktop`, generated from
+  Fedora's entry, with `Exec=pw-v4l2 cheese` and `DBusActivatable=false`
+  (with D-Bus activation on, GNOME ignores `Exec`). It takes priority over
+  both Fedora's and the flatpak's launcher. `--undo` removes it. Under
+  `pw-v4l2`, `/dev/video0` is the PipeWire camera and the raw nodes are
+  hidden (checked with `pw-v4l2 v4l2-ctl --list-devices`).
+- Other V4L2-only apps can be started the same way: `pw-v4l2 <app>`.
+- Both scripts change only your user's files; no root is needed.
 
 ## Known issue: two thin horizontal lines (libcamera, not fixed here)
 After the driver fix, two faint, fixed, bluish horizontal lines may remain
