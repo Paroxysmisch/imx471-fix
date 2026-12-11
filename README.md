@@ -164,6 +164,7 @@ scripts/build.sh           test-build as your user; compare code with Fedora's
 scripts/render.sh          regenerate the generated files from config.env
 scripts/selftest.sh        checks without root (--camera: use camera, --initramfs: scratch image)
 scripts/check-installed.sh post-reboot checklist (--camera: 60-frame capture)
+scripts/stale-lines-test.sh raw-capture test for stale cache lines (the dashes)
 scripts/lint.sh            shellcheck everything + generated-file check
 work/                      downloads, extracted trees, builds (git-ignored)
 ```
@@ -230,6 +231,15 @@ cam -c 1 --capture=60                           # frame lines show about 30 fps 
 
 Finally, open the Camera app (Snapshot) and wave a hand quickly in front of
 the camera. There should be **no blue/orange horizontal lines** around it.
+
+For an objective check, `scripts/stale-lines-test.sh` captures raw frames and
+looks for 64-byte blocks that are exact copies of an earlier use of the same
+buffer (stale cache lines). With the bug, the patch author found 7.3% of
+blocks repeated exactly 4 frames back. With the patched driver on this
+machine (2026-12-11), every distance from 1 to 8 frames gave about 0.006%,
+the noise floor. That run was never compared against Fedora's stock driver
+here, though. To do that, boot a kernel the DKMS package doesn't cover
+(e.g. 7.2.4) and run the script again.
 
 ## Uninstall
 ```fish
