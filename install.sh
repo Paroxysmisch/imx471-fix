@@ -59,6 +59,8 @@ if [[ $DO_DKMS -eq 1 ]]; then
     else
         die "/usr/lib/kernel/install.d/40-dkms.install missing; new kernels would not rebuild $DKMS_NAME"
     fi
+    # dkms.service (autoinstall at boot) is a fallback; report, don't change.
+    info "dkms.service (boot-time autoinstall fallback): $(systemctl is-enabled dkms.service 2>/dev/null || true)"
 
     info "installing depmod override $DEPMOD_CONF"
     install -D -m 0644 "$DEPMOD_CONF_SRC" "$DEPMOD_CONF"
