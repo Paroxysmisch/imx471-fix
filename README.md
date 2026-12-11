@@ -1,0 +1,293 @@
+# imx471-fix: built-in webcam fixes for the ThinkPad X1 Carbon Gen 14 on Fedora
+
+Three independent fixes for the Sony IMX471 camera behind Intel IPU7 on a
+ThinkPad X1 Carbon Gen 14 (21V8S0VG00, Panther Lake) running Fedora 44 with
+kernel 7.3.x and libcamera 0.7.2:
+
+| # | Problem | Fix | Installed as |
+|---|---------|-----|--------------|
+| 1 | Blue/orange horizontal dashes around moving objects ([Fedora bug 2502786](https://bugzilla.redhat.com/show_bug.cgi?id=2502786)) | Fedora's own IPU7 driver plus one upstream patch, built with DKMS | DKMS package `ipu7-snoop/1.0` → `/lib/modules/<kver>/extra/intel-ipu7{,-isys}.ko.xz`, plus `/etc/depmod.d/ipu7-snoop.conf` |
+| 2 | Image too dark even at maximum exposure/gain | Longer frame (more exposure range) and 2× sensor digital gain, set by udev at boot | `/etc/udev/rules.d/99-imx471-camera.rules` |
+| 3 | No libcamera tuning for the IMX471 (it falls back to `uncalibrated.yaml`) | Hand-tuned colour matrix for the simple IPA | `/etc/libcamera/ipa/simple/imx471.yaml` |
+
+All names and values (DKMS name/version, kernel restriction, sensor settings,
+install paths, patch URL and checksum) are defined once in
+[`config.env`](config.env).
+
+## Fix 1: the IPU7 cache-coherency patch
+
+### What's wrong
+The IPU7 input system (ISYS) writes captured frames to memory **without
+snooping the CPU caches** (`is_snoop = 0` on the firmware output pin). On x86,
+the DMA API assumes devices are cache-coherent, so videobuf2's "sync for CPU"
+does nothing. If the CPU read a buffer the last time it was used, it can see
+stale 64-byte cache lines from that older frame. Where the scene moves, these
+show up as short coloured horizontal dashes. `LIBGL_ALWAYS_SOFTWARE=1 qcam`
+hides the problem only because it reads the frames differently, and it costs
+about a third of the CPU.
+
+### Which patch, and why
+- Requested originally: *"[PATCH] media: staging/ipu7: Synchronize capture
+  buffers at the vb2 boundaries"* by Christian Murphy, 2026-08-24
+  (`<20260824224139.21256-1-christian@themurphys.eu>`). It flushes each buffer
+  with `clflush` in `buf_prepare`/`buf_finish`. When checked (2026-12-11) it
+  was still **New** on patchwork with no replies and no v2.
+- **Used instead:** *"[PATCH] media: staging/ipu7: snoop ISYS writes to
+  capture buffers"* by **Sergey Lebedev**, 2026-10-07
+  (`<20261007183311.24637-1-lsa.uz@pm.me>`,
+  [patchwork](https://patchwork.linuxtv.org/project/linux-media/patch/20261007183311.24637-1-lsa.uz@pm.me/),
+  [lore](https://lore.kernel.org/linux-media/20261007183311.24637-1-lsa.uz@pm.me/)).
+  It's a one-line change that sets `is_snoop = 1`, so the hardware keeps the
+  CPU caches coherent. It carries `Fixes: a516d36bdc3d` and `Cc: stable`. On
+  2026-11-25 the maintainer, Sakari Ailus, replied that it (and Antti
+  Laakso's equivalent for the IPU7 code in the ipu6 driver) **has been
+  merged** into the media tree. It isn't in Fedora 7.3.8-200.fc44, in any
+  7.3.y stable release up to 7.3.8, or in Linus's tree as of v7.4-rc6
+  (checked on 2026-12-11). Its
+  author reports that with snooping on, no stale rows were left at all,
+  whereas `clflush` before reading still left a few. Because this is the fix
+  upstream took, it's also what Fedora will eventually ship.
+- The patch is stored, byte-for-byte as downloaded from patchwork, in
+  [`patches/`](patches/) under a provenance note with its SHA-256.
+
+### Where the driver source comes from
+`src/ipu7/` is `drivers/staging/media/ipu7` from Fedora's **signed kernel
+SRPM `kernel-7.3.8-200.fc44.src.rpm`**, after the patches that `kernel.spec`
+`%prep` applies (`patch-7.3-redhat.patch`, which doesn't touch this
+directory, and the empty `linux-kernel-test.patch`). Checksums are in
+[`src/FEDORA-SOURCE`](src/FEDORA-SOURCE). Git history shows the pristine
+import and the patch as separate commits, so `git show` on the patch commit
+gives the exact change.
+
+**Proof that it matches what Fedora ships:** Fedora built 7.3.8 with the same
+gcc (16.2.1 20261029) that's installed here. Built from the pristine import
+commit, both modules have **byte-identical `.text`** (machine code) to
+Fedora's `intel-ipu7.ko.xz` and `intel-ipu7-isys.ko.xz`. With the patch,
+`intel-ipu7` is still identical, and `intel-ipu7-isys` differs by **one
+instruction** in `ipu7_isys_fw_pin_cfg` (`mov $0x1` → `mov $0x101`, which
+sets the `is_snoop` bit). `scripts/build.sh` repeats this comparison on every
+build.
+
+### How it's installed
+- DKMS package `ipu7-snoop/1.0` ([`dkms/dkms.conf`](dkms/dkms.conf)) builds
+  `intel-ipu7` and `intel-ipu7-isys` with `CONFIG_VIDEO_INTEL_IPU7=m`, **only
+  for kernels matching `^7\.3\.`** (`BUILD_EXCLUSIVE_KERNEL`). This copy is
+  frozen at Fedora's 7.3 driver and could be wrong on 7.4, so it's never
+  built there.
+- **Priority over Fedora's copy:** Fedora's dkms always installs into
+  `/lib/modules/<kver>/extra/`, ignoring `DEST_MODULE_LOCATION`. Fedora ships
+  no `depmod.d` config, so depmod uses its default search order,
+  `updates built-in`, and `extra/` gets the *same* priority as `kernel/`.
+  Tested in a scratch tree: which copy wins then depends on directory scan
+  order. [`dkms/depmod.conf`](dkms/depmod.conf), installed as
+  `/etc/depmod.d/ipu7-snoop.conf`, adds `override intel-ipu7 * extra` and
+  `override intel-ipu7-isys * extra`. Note that the names must be the
+  hyphenated *file* names; underscores don't work. With that file, `extra/`
+  wins in both orders (`scripts/selftest.sh`, step 4). It only affects these
+  two modules, and does nothing for kernels without a DKMS copy.
+- **New kernels:** `install.sh` installs `dkms` and `kernel-devel-matched`.
+  Fedora's dkms package provides `/usr/lib/kernel/install.d/40-dkms.install`,
+  so `kernel-install` (run on every kernel package install) calls
+  `dkms kernel_postinst`, which rebuilds `AUTOINSTALL="yes"` packages. For
+  7.4+ kernels, `BUILD_EXCLUSIVE_KERNEL` skips the build, and Fedora's stock
+  driver is used.
+- **Secure Boot:** it was *disabled* on this machine when checked
+  (`mokutil --sb-state`). Fedora's dkms signs the modules anyway, with a key it
+  generates in `/var/lib/dkms/mok.key` / `mok.pub`. Those files stay there and
+  are never copied into this repository. If you turn Secure Boot on,
+  `install.sh` prints the enrolment steps (see below). It never changes
+  Secure Boot or bootloader settings.
+- Out-of-tree modules taint the kernel with flag `O`. That's expected, and
+  it's how `scripts/check-installed.sh` tells the DKMS copy from Fedora's.
+
+## Fix 2: sensor brightness (udev)
+libcamera's automatic exposure reaches the driver maximums (exposure 1290 at
+the default frame length, analogue gain 800), and the image is still dark.
+Two sensor controls that libcamera never touches are set when the sensor's
+V4L2 subdevice appears:
+
+- `vertical_blanking=1528` doubles the frame length from 1308 to 2616 lines,
+  which allows twice the exposure (the maximum becomes 2598). The frame rate
+  drops from 60 to about 30 fps (28.9 fps measured).
+- `digital_gain=512` is 2× sensor digital gain (256 = 1×).
+
+[`udev/99-imx471-camera.rules`](udev/99-imx471-camera.rules) is generated
+from `config.env` by `scripts/render.sh`. It matches any `v4l-subdev*` whose
+`name` is `imx471*`, so the changing subdevice number doesn't matter, and it
+runs `v4l2-ctl` (package `v4l-utils`). `install.sh` reloads the rules, resets
+both controls to their defaults, triggers the rule and reads the values back,
+so it takes effect without a reboot.
+
+## Fix 3: libcamera tuning file
+libcamera 0.7.2 has no tuning file or sensor helper for the IMX471. It looks
+for `imx471.yaml` in `/etc/libcamera/ipa/simple/` before
+`/usr/share/libcamera/ipa/simple/`.
+[`libcamera/imx471.yaml`](libcamera/imx471.yaml) is a hand-tuned colour
+matrix, not a measured calibration. Its rows sum to 1.30 on purpose, as a
+brightness boost. It's installed exactly as written. PipeWire only reads it
+when it starts, so restart PipeWire or reboot afterwards.
+
+## Repository layout
+```
+config.env                 every name/value used below (single source of truth)
+install.sh / uninstall.sh  run with sudo
+src/ipu7/                  Fedora 7.3.8-200.fc44 IPU7 driver + the patch
+src/FEDORA-SOURCE          SRPM/tarball provenance and checksums
+patches/                   upstream patch with provenance note + SHA-256
+dkms/dkms.conf             DKMS package (generated)
+dkms/depmod.conf           depmod override (generated)
+udev/99-imx471-camera.rules  sensor controls (generated)
+libcamera/imx471.yaml      tuning file (verbatim)
+scripts/fetch-source.sh    get Fedora's driver source for a kernel release
+scripts/fetch-patch.sh     download + verify the patch (--verify: offline check)
+scripts/apply-patch.sh     apply the patch to src/ipu7 (no-op if applied)
+scripts/build.sh           test-build as your user; compare code with Fedora's
+scripts/render.sh          regenerate the generated files from config.env
+scripts/selftest.sh        pre-install checks, no root (--camera: use camera)
+scripts/check-installed.sh post-reboot checklist (--camera: 60-frame capture)
+scripts/lint.sh            shellcheck everything + generated-file check
+work/                      downloads, extracted trees, builds (git-ignored)
+```
+Scripts refuse to run as root unless they need it (`install.sh`,
+`uninstall.sh`), which in turn refuse to run without it. They all work from
+any directory.
+
+## Install
+From fish, in this directory:
+
+```fish
+scripts/selftest.sh --camera     # optional, as your user: everything that can be checked without root
+sudo ./install.sh
+```
+
+`install.sh` is safe to run again. It:
+1. installs `dkms`, `v4l-utils`, `kernel-devel-<running>` and
+   `kernel-devel-matched-<running>`, and checks that dkms's kernel-install
+   hook exists;
+2. installs the depmod override, removes any earlier version of the DKMS
+   package, copies `src/ipu7` and `dkms.conf` to `/usr/src/ipu7-snoop-1.0`,
+   runs `dkms add`, `build` and `install` for the running kernel (and any
+   other installed 7.3 kernel with headers), and checks that
+   `modinfo -n intel_ipu7_isys` points to `extra/`;
+3. if Secure Boot is enabled, checks the module signatures and whether the
+   DKMS key is enrolled;
+4. installs the udev rule, reloads udev, triggers the rule for the imx471
+   subdevice and reads the values back;
+5. installs the tuning file;
+6. prints the remaining manual steps.
+
+Remaining manual steps (also printed by `install.sh`):
+1. **Only if Secure Boot is enabled** and the key isn't enrolled yet:
+   ```fish
+   sudo mokutil --import /var/lib/dkms/mok.pub
+   ```
+   Pick a one-time password. At the next boot, shim shows a blue
+   **"Perform MOK management"** screen (MokManager). Press a key within 10
+   seconds, then choose **Enroll MOK → Continue → Yes**, type the password,
+   and choose **Reboot**. If you miss the timeout, the system boots normally
+   without enrolling; run the import again. Until the key is enrolled, the
+   signed DKMS modules won't load (the camera won't work).
+2. Reboot to replace the loaded stock driver: `systemctl reboot`
+3. As your user (not sudo), to use the tuning file right away without a
+   reboot: `systemctl --user restart pipewire wireplumber`
+
+## Checking it works (after the reboot)
+Automated, as your user (close camera apps first):
+
+```fish
+scripts/check-installed.sh --camera
+```
+
+The same checks by hand (fish syntax):
+
+```fish
+dkms status                                     # ipu7-snoop/1.0, 7.3.8-200.fc44.x86_64, x86_64: installed
+modinfo -n intel_ipu7_isys                      # /lib/modules/7.3.8-200.fc44.x86_64/extra/intel-ipu7-isys.ko.xz
+cat /sys/module/intel_ipu7_isys/taint           # contains O = the loaded module is the DKMS build
+set dev /dev/(basename (dirname (grep -l '^imx471' /sys/class/video4linux/v4l-subdev*/name)))
+v4l2-ctl -d $dev --get-ctrl vertical_blanking,digital_gain   # 1528 and 512
+cam -c 1 --capture=60                           # frame lines show about 30 fps (28.9 measured)
+```
+
+Finally, open the Camera app (Snapshot) and wave a hand quickly in front of
+the camera. There should be **no blue/orange horizontal lines** around it.
+
+## Uninstall
+```fish
+sudo ./uninstall.sh
+systemctl reboot
+```
+This removes every version of the DKMS package from every kernel, plus
+`/usr/src/ipu7-snoop-*`, the depmod override, the udev rule and the tuning
+file. It then runs `depmod` for every installed kernel and checks that
+`modinfo` resolves to Fedora's `kernel/` copies again. After a reboot,
+Fedora's stock driver and the sensor's default controls are back. The
+packages `dkms`, `kernel-devel(-matched)` and `v4l-utils` are left installed;
+remove them with dnf if you like.
+
+## Redoing the driver for a new kernel
+Fedora 7.3.y updates are rebuilt **automatically** by DKMS from the frozen
+7.3.8 source. That's usually fine, but it would silently undo any IPU7 fixes
+the newer 7.3.y brings in. To rebase onto the new kernel's own source (as your
+user, after booting it and installing its `kernel-devel`):
+
+```fish
+scripts/fetch-source.sh                 # replaces src/ipu7 with Fedora's source for `uname -r`
+git add src; git commit -m "Import Fedora <nvr> drivers/staging/media/ipu7 (unmodified)"
+git diff HEAD~1 -- src/ipu7             # what changed vs. the previous import (+ the patch, now reverted)
+scripts/apply-patch.sh                  # stops if the patch no longer applies cleanly
+git add src; git commit -m "Apply snoop patch to src/ipu7"
+scripts/build.sh                        # compiles? intel-ipu7 .text identical to Fedora's?
+# Bump DKMS_VERSION in config.env (e.g. 1.1), then:
+scripts/render.sh; scripts/lint.sh; scripts/selftest.sh
+git commit -am "Bump ipu7-snoop to 1.1 for <nvr>"
+sudo ./install.sh                       # removes 1.0, installs 1.1
+```
+
+If `scripts/apply-patch.sh` reports that the patch is already applied in
+reverse, or `grep -n is_snoop src/ipu7/ipu7-isys-video.c` already shows
+`is_snoop = 1` in Fedora's pristine source, **Fedora has shipped the fix.
+Uninstall instead** (see below). `scripts/fetch-patch.sh` re-downloads the
+patch and stops if its SHA-256 no longer matches `config.env` (for example
+if patchwork added review tags).
+
+## When to remove it all
+Run `sudo ./uninstall.sh` and reboot when any of these happens. For a
+partial removal, delete only the relevant file and keep the rest.
+
+- **Fedora ships the IPU7 fix.** It was merged into the media tree with
+  `Cc: stable`, so it should reach a 7.3.y/7.4.y stable kernel. Check with:
+  ```fish
+  rpm -q --changelog kernel-core | grep -i 'snoop ISYS'
+  ```
+  or see whether the Fedora source contains `is_snoop = 1` (see above). Once
+  it's there, the DKMS copy is redundant (and would mask later fixes).
+- **Fedora moves to kernel 7.4.** DKMS stops building `ipu7-snoop` for 7.4
+  kernels by itself, and Fedora's driver is used. Uninstall to clean up once
+  no 7.3 kernels are left. **Caveat:** as of v7.4-rc6, Linus's tree still has
+  `is_snoop = 0` in `drivers/staging/media/ipu7` (the fix is queued in the
+  media tree for a later merge window). So the coloured lines will probably
+  **come back on 7.4** until the `Cc: stable` backport reaches Fedora's 7.4.y
+  (check with the `rpm -q --changelog` command above). If that happens, you
+  can redo this project for 7.4 by following "Redoing the driver for a new
+  kernel" with `DKMS_KERNEL_REGEX='^7\.4\.'`, after checking which driver
+  binds the camera on 7.4. The 7.4 development tree also adds IPU7 support to
+  the ipu6 driver (`drivers/media/pci/intel/ipu6/ipu7-*`), and Antti Laakso's
+  matching snoop patch was merged for that path.
+- **Fedora's libcamera gains IMX471 support** (a sensor helper and/or
+  `/usr/share/libcamera/ipa/simple/imx471.yaml`). Our file in `/etc`
+  **overrides** a shipped one, so remove `/etc/libcamera/ipa/simple/imx471.yaml`
+  (and restart PipeWire). With a sensor helper, libcamera's AGC may also
+  handle brightness well enough on its own, so consider dropping the udev rule.
+  Check with:
+  ```fish
+  ls /usr/share/libcamera/ipa/simple/
+  cam -l 2>&1 | grep -i 'sensor helper'   # the "Failed to create camera sensor helper for imx471" warning disappears
+  ```
+  `scripts/check-installed.sh` also reports when Fedora ships an `imx471.yaml`.
+
+## Troubleshooting
+- DKMS build log: `/var/lib/dkms/ipu7-snoop/1.0/build/make.log`
+- Kernel messages: `journalctl -k -b | grep -i ipu7`
+- If the controls didn't apply (for example, the camera was streaming during
+  install): `sudo udevadm trigger --action=add --subsystem-match=video4linux`
