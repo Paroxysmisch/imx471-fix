@@ -1,0 +1,159 @@
+# Provenance note (added by scripts/fetch-patch.sh; not part of the upstream patch)
+#
+# Title:   [PATCH] media: staging/ipu7: snoop ISYS writes to capture buffers
+# Author:  Sergey Lebedev <lsa.uz@pm.me>
+# Date:    2026-10-07 (posted to linux-media)
+# Msg-ID:  <20261007183311.24637-1-lsa.uz@pm.me>
+# Lore:    https://lore.kernel.org/linux-media/20261007183311.24637-1-lsa.uz@pm.me/
+# Patchwork: https://patchwork.linuxtv.org/project/linux-media/patch/20261007183311.24637-1-lsa.uz@pm.me/
+# Downloaded from: https://patchwork.linuxtv.org/patch/164371/mbox/
+# SHA-256 of the downloaded file (everything after the END OF NOTE line):
+#   e7c74168e42e44d35e90752312d9a57a86ad1ed4bb622e7d06cbf1c613aeff01
+# Status when imported: accepted into the media tree by Sakari Ailus
+# (2026-11-25), Cc: stable; not in Fedora kernel 7.3.8-200.fc44.
+# Used instead of Christian Murphy's unmerged clflush patch
+# (<20260824224139.21256-1-christian@themurphys.eu>) for the same bug.
+#
+# ==== END OF NOTE: everything below is the unmodified download ====
+From patchwork Wed Oct  7 18:33:34 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Sergey Lebedev <lsa.uz@pm.me>
+X-Patchwork-Id: 164371
+X-Patchwork-Delegate: sakari.ailus@iki.fi
+Received: from sea.lore.kernel.org ([172.234.253.10])
+	by linuxtv.org with esmtps  (TLS1.3) tls
+ TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+	(Exim 4.96)
+	(envelope-from
+ <linux-media+bounces-76975-patchwork=linuxtv.org@vger.kernel.org>)
+	id 1xEWXw-0007QG-19
+	for patchwork@linuxtv.org;
+	Wed, 07 Oct 2026 18:39:25 +0000
+Received: from smtp.subspace.kernel.org (conduit.subspace.kernel.org
+ [100.90.174.1])
+	by sea.lore.kernel.org (Postfix) with ESMTP id F338929C3D
+	for <patchwork@linuxtv.org>; Wed,  7 Oct 2026 18:33:45 +0000 (UTC)
+Received: from localhost.localdomain (localhost.localdomain [127.0.0.1])
+	by smtp.subspace.kernel.org (Postfix) with ESMTP id 8D2104CDA30;
+	Wed,  7 Oct 2026 18:33:45 +0000 (UTC)
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key) header.d=pm.me header.i=@pm.me header.b="fs/gdLJQ"
+X-Original-To: linux-media@vger.kernel.org
+Received: from mail-106121.protonmail.ch (mail-106121.protonmail.ch
+ [79.135.106.121])
+	(using TLSv1.2 with cipher ECDHE-RSA-AES256-GCM-SHA384 (256/256 bits))
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id A8C9F3C5DD4
+	for <linux-media@vger.kernel.org>; Wed,  7 Oct 2026 18:33:43 +0000 (UTC)
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=none smtp.client-ip=79.135.106.121
+ARC-Seal: i=1; a=rsa-sha256; d=subspace.kernel.org; s=arc-20240116;
+	t=1791398025; cv=none;
+ b=qGN8U5isvA2jxqEX55JYKiA26fxd0Q3m1F/C6/ZhPA7xNOl0iVPmCj+6cj0w9YifPgq2K+5R1u/9kTDDMzgbkB6QeqcXR3BGbfEmfXFnFz438sr6XWcSvN++sa2AzavzIYx1shtbaRG58mSMPfpChiIMyMDQrSUBXP+AZMg3zbs=
+ARC-Message-Signature: i=1; a=rsa-sha256; d=subspace.kernel.org;
+	s=arc-20240116; t=1791398025; c=relaxed/simple;
+	bh=VZb+WC/Fd3ofksGUyrfR6oLxX0zLZ9X6xa68XA5pzDY=;
+	h=Date:To:From:Cc:Subject:Message-ID:MIME-Version:Content-Type;
+ b=OvK91Xdi4f09b/OOr1SQbuF1Sn4KJTLMzpAlmJMvXTjwXxh2QfnZ7NdYbMbqmHcjMjgHmt4wXA5mXFY/W+5T1jWtg9/bUTsCSYNXeT7EDVYjCnN7SpxZ4f7KWvdkd0YFTsyz6wSFwg3R9C/P8qLnCv0YtG51JGGWzWw1p72J+Qw=
+ARC-Authentication-Results: i=1; smtp.subspace.kernel.org;
+ dmarc=pass (p=quarantine dis=none) header.from=pm.me;
+ spf=pass smtp.mailfrom=pm.me;
+ dkim=pass (2048-bit key) header.d=pm.me header.i=@pm.me header.b=fs/gdLJQ;
+ arc=none smtp.client-ip=79.135.106.121
+Authentication-Results: smtp.subspace.kernel.org;
+ dmarc=pass (p=quarantine dis=none) header.from=pm.me
+Authentication-Results: smtp.subspace.kernel.org; spf=pass smtp.mailfrom=pm.me
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=pm.me;
+	s=protonmail3; t=1791398021; x=1791657221;
+	bh=VZb+WC/Fd3ofksGUyrfR6oLxX0zLZ9X6xa68XA5pzDY=;
+	h=Date:To:From:Cc:Subject:Message-ID:Feedback-ID:From:To:Cc:Date:
+	 Subject:Reply-To:Feedback-ID:Message-ID:BIMI-Selector;
+	b=fs/gdLJQ5SuO8ISCgDbLbBTPtN1IhOp5mzz4ieW5AjC5vBHDcEu6YbJ/urR8QwSK9
+	 2qwuBXlhVPVV1mzH1YQTv4vffD7iAGza52FhRmsx9r8/XJJOpFfnFARtMxjwynWZ2K
+	 UJ/FUC8rGew2LRondIAbj+xkJdnXNIbbN9b62HAJBGni5k6hyiAbx95as8ev42Czf7
+	 isrWWOGs5G+yP5eZQjwtcmUc9VfvTcETc0OnHKzxn+feXl3Nkub8/hrJzQ3I1+OQ3G
+	 GHPoAL324uNfgRHZphqKD+gvJmKm+Zw/tMUeK+IM+WI1a1UdkDXEJTwkYZmNSc9JBu
+	 Hjdw7wxL30HWA==
+Date: Wed, 07 Oct 2026 18:33:34 +0000
+To: Sakari Ailus <sakari.ailus@linux.intel.com>
+From: Sergey Lebedev <lsa.uz@pm.me>
+Cc: Bingbu Cao <bingbu.cao@amd.com>,
+ Antti Laakso <antti.laakso@linux.intel.com>,
+ German Pablo Lindo <germanpapulindez@gmail.com>,
+ Hans Verkuil <hverkuil@kernel.org>,
+ Mauro Carvalho Chehab <mchehab@kernel.org>,
+ Greg Kroah-Hartman <gregkh@linuxfoundation.org>, linux-media@vger.kernel.org,
+ linux-staging@lists.linux.dev, linux-kernel@vger.kernel.org
+Subject: [PATCH] media: staging/ipu7: snoop ISYS writes to capture buffers
+Message-ID: <20261007183311.24637-1-lsa.uz@pm.me>
+Feedback-ID: 113843758:user:proton
+X-Pm-Message-ID: b6d0aae312015e538990f4e9a1e3a888ecc16031
+Precedence: bulk
+X-Mailing-List: linux-media@vger.kernel.org
+List-Id: <linux-media.vger.kernel.org>
+List-Subscribe: <mailto:linux-media+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:linux-media+unsubscribe@vger.kernel.org>
+MIME-Version: 1.0
+X-LSpam-Score: -6.3 (------)
+X-LSpam-Report: No,
+ score=-6.3 required=5.0
+ tests=ARC_SIGNED=0.001,ARC_VALID=-0.1,BAYES_00=-1.9,DKIM_SIGNED=0.1,DKIM_VALID=-0.1,DKIM_VALID_AU=-0.1,DMARC_PASS=-0.001,HEADER_FROM_DIFFERENT_DOMAINS=0.5,MAILING_LIST_MULTI=-1,RCVD_IN_VALIDITY_CERTIFIED=-3,RCVD_IN_VALIDITY_RPBL=1.31,RCVD_IN_VALIDITY_SAFE=-2,SPF_HELO_NONE=0.001,SPF_PASS=-0.001
+ autolearn=ham autolearn_force=no
+
+The driver sets is_snoop = 0 on the ISYS output pin, so the ISYS writes
+capture buffers without snooping the CPU caches. vb2 syncs each buffer
+for the CPU, but on x86 the DMA API takes the device to be coherent and
+that sync does nothing. A CPU that read a buffer before then reads cache
+lines of that buffer's earlier frame, which show as horizontal streaks
+wherever the scene moves.
+
+Set is_snoop on the capture pin, not only for metadata as the TODO had
+it: the CPU reads pixel data too. IPU6 sets snoopable on its pins.
+
+Tested on a Surface Pro 11 (Lunar Lake IPU7), reading every frame with
+the CPU. With a VD55G0 at 644x604 and 320x240 in 8-bit mono, frames
+holding rows of the buffer's previous fill went from 301 of 698 and 684
+of 697 to none. With an OV13858 in raw at 4224x3136, about 790 MB/s, 300
+frames came at 29.95 fps without a gap either way.
+
+Fixes: a516d36bdc3d ("media: staging/ipu7: add IPU7 input system device driver")
+Cc: stable@vger.kernel.org
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Sergey Lebedev <lsa.uz@pm.me>
+Reported-by: German Pablo Lindo <germanpapulindez@gmail.com>
+Tested-by: German Pablo Lindo <germanpapulindez@gmail.com>
+---
+Tested with the bit as a module parameter, both values in one boot, on
+this driver plus Ruslan Koreev's monochrome formats [1], which the
+VD55G0 needs. No row ever equalled the same row of the frame before it.
+A clflush of each buffer before reading, later than any buf_finish could
+run, still left 61 and 24 such rows of 101352 and 46389 (another boot);
+with is_snoop set, none. At 4224x3136 no row was stale even without
+snoop: four 26 MB buffers do not stay in the cache. Not tested on IPU 7.5.
+
+The ipu6 driver's IPU7 path, drivers/media/pci/intel/ipu6/ipu7-fw-isys.c,
+also used for IPU8, memsets the pin and leaves is_snoop at 0 too.
+Released kernels drive IPU7 only with this driver, hence the stable tag.
+I can send the same change for the ipu6 path, untested here.
+
+[1] https://lore.kernel.org/linux-media/20260924171820.1179823-5-koreev.r@gmail.com/
+
+ drivers/staging/media/ipu7/ipu7-isys-video.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/drivers/staging/media/ipu7/ipu7-isys-video.c b/drivers/staging/media/ipu7/ipu7-isys-video.c
+index 8c6730833f2..13968caf64d 100644
+--- a/drivers/staging/media/ipu7/ipu7-isys-video.c
++++ b/drivers/staging/media/ipu7/ipu7-isys-video.c
+@@ -407,8 +407,7 @@ static int ipu7_isys_fw_pin_cfg(struct ipu7_isys_video *av,
+ 	output_pin->link.pbk_slot_id = IPU_MSG_LINK_PBK_SLOT_ID_DONT_CARE;
+ 	output_pin->link.dest = IPU_INSYS_OUTPUT_LINK_DEST_MEM;
+ 	output_pin->link.use_sw_managed = 1;
+-	/* TODO: set the snoop bit for metadata capture */
+-	output_pin->link.is_snoop = 0;
++	output_pin->link.is_snoop = 1;
+ 
+ 	/* output pin crop */
+ 	output_pin->crop.line_top = 0;
