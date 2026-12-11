@@ -6,7 +6,7 @@ kernel 7.3.x and libcamera 0.7.2:
 
 | # | Problem | Fix | Installed as |
 |---|---------|-----|--------------|
-| 1 | Blue/orange horizontal dashes around moving objects ([Fedora bug 2502786](https://bugzilla.redhat.com/show_bug.cgi?id=2502786)) | Fedora's own IPU7 driver plus one upstream patch, built with DKMS | DKMS package `ipu7-snoop/1.0` → `/lib/modules/<kver>/extra/intel-ipu7{,-isys}.ko.xz`, plus `/etc/depmod.d/ipu7-snoop.conf` |
+| 1 | Blue/orange horizontal dashes around moving objects ([Fedora bug 2502786](https://bugzilla.redhat.com/show_bug.cgi?id=2502786)) | Fedora's own IPU7 driver plus one upstream patch, built with DKMS | DKMS package `ipu7-snoop/1.0` → `/lib/modules/<kver>/extra/intel-ipu7{,-isys}.ko.xz`, plus `/etc/depmod.d/ipu7-snoop.conf` and `/etc/dracut.conf.d/ipu7-snoop.conf` |
 | 2 | Image too dark even at maximum exposure/gain | Longer frame (more exposure range) and 2× sensor digital gain, set by udev at boot | `/etc/udev/rules.d/99-imx471-camera.rules` |
 | 3 | No libcamera tuning for the IMX471 (it falls back to `uncalibrated.yaml`) | Hand-tuned colour matrix for the simple IPA | `/etc/libcamera/ipa/simple/imx471.yaml` |
 
@@ -85,6 +85,21 @@ build.
   hyphenated *file* names; underscores don't work. With that file, `extra/`
   wins in both orders (`scripts/selftest.sh`, step 4). It only affects these
   two modules, and does nothing for kernels without a DKMS copy.
+- **Keeping the driver out of the initramfs:** Fedora's dracut module
+  `70kernel-modules-extra` copies every module named in a depmod.d `override`
+  line into the initramfs, and dkms regenerates every initramfs after an
+  install. The IPU7 driver doesn't declare its firmware (`MODULE_FIRMWARE`),
+  so the firmware isn't copied with it. The first install went wrong exactly
+  this way: `intel_ipu7` loaded from the initramfs, failed with
+  `Requesting signed firmware intel/ipu/ipu7ptl_fw.bin failed` (-ENOENT),
+  never retried, and `intel_ipu7_isys` and the camera never appeared.
+  [`dkms/dracut.conf`](dkms/dracut.conf), installed as
+  `/etc/dracut.conf.d/ipu7-snoop.conf`, sets
+  `omit_drivers+=" intel_ipu7 intel_ipu7_isys "`, so the driver loads from
+  the root filesystem as Fedora's stock driver always did. `install.sh`
+  installs it *before* `dkms install`, then checks every 7.3 initramfs with
+  `lsinitrd` and regenerates any that still contain the modules.
+  `scripts/selftest.sh --initramfs` checks this without root.
 - **New kernels:** `install.sh` installs `dkms` and `kernel-devel-matched`.
   Fedora's dkms package provides `/usr/lib/kernel/install.d/40-dkms.install`,
   so `kernel-install` (run on every kernel package install) calls
@@ -99,6 +114,9 @@ build.
   Secure Boot or bootloader settings.
 - Out-of-tree modules taint the kernel with flag `O`. That's expected, and
   it's how `scripts/check-installed.sh` tells the DKMS copy from Fedora's.
+  With Secure Boot off, you'll also see `E` ("module verification failed:
+  signature and/or required key missing"), because the DKMS key isn't
+  enrolled. That's harmless.
 
 ## Fix 2: sensor brightness (udev)
 libcamera's automatic exposure reaches the driver maximums (exposure 1290 at
@@ -136,6 +154,7 @@ src/FEDORA-SOURCE          SRPM/tarball provenance and checksums
 patches/                   upstream patch with provenance note + SHA-256
 dkms/dkms.conf             DKMS package (generated)
 dkms/depmod.conf           depmod override (generated)
+dkms/dracut.conf           keeps the IPU7 modules out of the initramfs (generated)
 udev/99-imx471-camera.rules  sensor controls (generated)
 libcamera/imx471.yaml      tuning file (verbatim)
 scripts/fetch-source.sh    get Fedora's driver source for a kernel release
@@ -143,7 +162,7 @@ scripts/fetch-patch.sh     download + verify the patch (--verify: offline check)
 scripts/apply-patch.sh     apply the patch to src/ipu7 (no-op if applied)
 scripts/build.sh           test-build as your user; compare code with Fedora's
 scripts/render.sh          regenerate the generated files from config.env
-scripts/selftest.sh        pre-install checks, no root (--camera: use camera)
+scripts/selftest.sh        checks without root (--camera: use camera, --initramfs: scratch image)
 scripts/check-installed.sh post-reboot checklist (--camera: 60-frame capture)
 scripts/lint.sh            shellcheck everything + generated-file check
 work/                      downloads, extracted trees, builds (git-ignored)
@@ -156,7 +175,7 @@ any directory.
 From fish, in this directory:
 
 ```fish
-scripts/selftest.sh --camera     # optional, as your user: everything that can be checked without root
+scripts/selftest.sh --camera --initramfs   # optional, as your user: everything checkable without root
 sudo ./install.sh
 ```
 
@@ -164,7 +183,7 @@ sudo ./install.sh
 1. installs `dkms`, `v4l-utils`, `kernel-devel-<running>` and
    `kernel-devel-matched-<running>`, and checks that dkms's kernel-install
    hook exists;
-2. installs the depmod override, removes any earlier version of the DKMS
+2. installs the dracut snippet and the depmod override, removes any earlier version of the DKMS
    package, copies `src/ipu7` and `dkms.conf` to `/usr/src/ipu7-snoop-1.0`,
    runs `dkms add`, `build` and `install` for the running kernel (and any
    other installed 7.3 kernel with headers), and checks that
@@ -218,7 +237,7 @@ sudo ./uninstall.sh
 systemctl reboot
 ```
 This removes every version of the DKMS package from every kernel, plus
-`/usr/src/ipu7-snoop-*`, the depmod override, the udev rule and the tuning
+`/usr/src/ipu7-snoop-*`, the depmod override, the dracut snippet, the udev rule and the tuning
 file. It then runs `depmod` for every installed kernel and checks that
 `modinfo` resolves to Fedora's `kernel/` copies again. After a reboot,
 Fedora's stock driver and the sensor's default controls are back. The
@@ -288,6 +307,12 @@ partial removal, delete only the relevant file and keep the rest.
 
 ## Troubleshooting
 - DKMS build log: `/var/lib/dkms/ipu7-snoop/1.0/build/make.log`
+- Camera missing, `intel_ipu7` loaded but `intel_ipu7_isys` not, and
+  `journalctl -k -b | grep ipu7` shows a firmware -ENOENT within the first
+  second of boot: the driver was loaded from the initramfs. Run
+  `sudo ./install.sh` again and reboot. To check an image:
+  `sudo lsinitrd /boot/initramfs-(uname -r).img | grep ipu7` should print
+  only `etc/depmod.d/ipu7-snoop.conf`.
 - Kernel messages: `journalctl -k -b | grep -i ipu7`
 - If the controls didn't apply (for example, the camera was streaming during
   install): `sudo udevadm trigger --action=add --subsystem-match=video4linux`
