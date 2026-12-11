@@ -1,0 +1,41 @@
+# Downloads and scratch space used by scripts/ (SRPMs, extracted kernel
+# source trees, downloaded patches, out-of-tree build directories).
+/work/
+
+# Fedora source packages and any other RPMs
+*.rpm
+*.src.rpm
+
+# Extracted kernel source trees / tarballs
+linux-*/
+kernel-*/
+*.tar
+*.tar.xz
+*.tar.gz
+
+# Kernel build artifacts
+*.o
+*.ko
+*.ko.xz
+*.ko.zst
+*.ko.gz
+*.mod
+*.mod.c
+*.mod.o
+.*.cmd
+.*.d
+*.o.d
+Module.symvers
+modules.order
+.tmp_versions/
+.cache.mk
+
+# Signing keys must never be committed (DKMS keeps its MOK key in /var/lib/dkms)
+*.key
+*.priv
+*.pem
+*.der
+*.x509
+*.crt
+mok.pub
+/var/

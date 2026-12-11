@@ -1,0 +1,116 @@
+# shellcheck shell=bash disable=SC2034  # variables are used by the scripts that source this
+# Shared helpers. Source this file; it is not meant to be executed.
+#   . "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"          (from scripts/)
+#   . "$(dirname -- "${BASH_SOURCE[0]}")/scripts/lib.sh"  (from the root)
+
+set -euo pipefail
+
+PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+WORK_DIR="$PROJECT_ROOT/work"
+
+# shellcheck source=../config.env
+. "$PROJECT_ROOT/config.env"
+
+SRC_DIR="$PROJECT_ROOT/$SRC_DIR_REL"
+PATCH_FILE="$PROJECT_ROOT/$PATCH_FILE_REL"
+UDEV_RULE="$PROJECT_ROOT/$UDEV_RULE_REL"
+TUNING_FILE="$PROJECT_ROOT/$TUNING_FILE_REL"
+DKMS_CONF="$PROJECT_ROOT/dkms/dkms.conf"
+DEPMOD_CONF_SRC="$PROJECT_ROOT/dkms/depmod.conf"
+FEDORA_SOURCE_RECORD="$PROJECT_ROOT/src/FEDORA-SOURCE"
+
+info() { printf '==> %s\n' "$*"; }
+warn() { printf 'WARNING: %s\n' "$*" >&2; }
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+require_root() {
+    [[ $EUID -eq 0 ]] || die "$(basename -- "$0") needs root. Run: sudo $0 $*"
+}
+
+require_non_root() {
+    [[ $EUID -ne 0 ]] || die "$(basename -- "$0") must run as your normal user, not root."
+}
+
+# require_cmd <command> <package-that-provides-it>
+require_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "'$1' not found. Install it with: sudo dnf install $2"
+}
+
+# Running kernel without the architecture suffix, e.g. 7.3.8-200.fc44
+kver_to_vr() {
+    local kver=$1
+    printf '%s\n' "${kver%.*}"
+}
+
+kernel_matches_dkms_regex() {
+    [[ $1 =~ $DKMS_KERNEL_REGEX ]]
+}
+
+# ---------------------------------------------------------------------------
+# Renderers for files generated from config.env (see scripts/render.sh)
+# ---------------------------------------------------------------------------
+render_dkms_conf() {
+    local i
+    cat <<EOF
+# Generated from config.env by scripts/render.sh. Do not edit by hand.
+PACKAGE_NAME="$DKMS_NAME"
+PACKAGE_VERSION="$DKMS_VERSION"
+# This frozen copy of Fedora's 7.3 driver must not be built for other kernels.
+BUILD_EXCLUSIVE_KERNEL="$DKMS_KERNEL_REGEX"
+AUTOINSTALL="yes"
+MAKE[0]="make -C \${kernel_source_dir} M=\${dkms_tree}/\${PACKAGE_NAME}/\${PACKAGE_VERSION}/build $DKMS_KCONFIG modules"
+EOF
+    for i in "${!DKMS_MODULES[@]}"; do
+        cat <<EOF
+BUILT_MODULE_NAME[$i]="${DKMS_MODULES[$i]}"
+# Fedora's dkms forces /extra regardless; depmod.conf gives extra/ priority.
+DEST_MODULE_LOCATION[$i]="/extra"
+EOF
+    done
+}
+
+render_depmod_conf() {
+    local m
+    cat <<EOF
+# Generated from config.env by scripts/render.sh. Do not edit by hand.
+# Installed as $DEPMOD_CONF by $DKMS_NAME (imx471-fix).
+# Fedora's dkms installs modules into /lib/modules/<kver>/extra/, which
+# without this file has the same depmod priority as Fedora's kernel/ copy.
+# Module names must match the file names (hyphens, no extension).
+EOF
+    for m in "${DKMS_MODULES[@]}"; do
+        printf 'override %s * extra\n' "$m"
+    done
+}
+
+render_udev_rule() {
+    cat <<EOF
+# Generated from config.env by scripts/render.sh. Do not edit by hand.
+# IMX471 sensor: double the frame length (more exposure headroom) and 2x digital gain.
+ACTION=="add", SUBSYSTEM=="video4linux", KERNEL=="v4l-subdev*", ATTR{name}=="$SENSOR_NAME_GLOB", RUN+="/usr/bin/v4l2-ctl -d \$devnode --set-ctrl vertical_blanking=$SENSOR_VBLANK,digital_gain=$SENSOR_DIGITAL_GAIN"
+EOF
+}
+
+# Fail if a committed generated file differs from what config.env produces.
+check_rendered() {
+    local ok=1
+    diff -u "$DKMS_CONF" <(render_dkms_conf) >&2 || ok=0
+    diff -u "$DEPMOD_CONF_SRC" <(render_depmod_conf) >&2 || ok=0
+    diff -u "$UDEV_RULE" <(render_udev_rule) >&2 || ok=0
+    [[ $ok -eq 1 ]] || die "generated files are out of date with config.env; run scripts/render.sh"
+}
+
+# Find the V4L2 subdevice node for the sensor (number is not stable).
+find_sensor_subdev() {
+    local d name
+    for d in /sys/class/video4linux/v4l-subdev*; do
+        [[ -r $d/name ]] || continue
+        name=$(<"$d/name")
+        # shellcheck disable=SC2053  # glob match against SENSOR_NAME_GLOB is intended
+        if [[ $name == $SENSOR_NAME_GLOB ]]; then
+            printf '/dev/%s\n' "$(basename -- "$d")"
+            return 0
+        fi
+    done
+    return 1
+}
