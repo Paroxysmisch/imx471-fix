@@ -165,6 +165,7 @@ scripts/render.sh          regenerate the generated files from config.env
 scripts/selftest.sh        checks without root (--camera: use camera, --initramfs: scratch image)
 scripts/check-installed.sh post-reboot checklist (--camera: 60-frame capture)
 scripts/stale-lines-test.sh raw-capture test for stale cache lines (the dashes)
+scripts/gpu-lines-test.sh  test for libcamera's GPU-debayer line artefacts (known issue)
 scripts/lint.sh            shellcheck everything + generated-file check
 work/                      downloads, extracted trees, builds (git-ignored)
 ```
@@ -314,6 +315,55 @@ partial removal, delete only the relevant file and keep the rest.
   cam -l 2>&1 | grep -i 'sensor helper'   # the "Failed to create camera sensor helper for imx471" warning disappears
   ```
   `scripts/check-installed.sh` also reports when Fedora ships an `imx471.yaml`.
+
+## Known issue: two thin horizontal lines (libcamera, not fixed here)
+After the driver fix, two faint, fixed, bluish horizontal lines may remain
+across the picture, at about 22% and 67% of the height in the Camera app.
+Diagnosed on 2026-12-11:
+
+- **Not the driver or the sensor.** Raw Bayer frames (`cam -s role=raw`) have
+  no rows that stand out across the width.
+- **libcamera's GPU debayer, when it scales.** The sensor delivers 1928×1088.
+  Snapshot asks for 1920×1080, and the GPU shader then samples the wrong
+  Bayer row at a few positions (rows 240 and 720 of 1080). At 1920×1088 there
+  are no lines; at 640×480 there's one every 15 rows.
+- **Only on the hardware GPU.** Software OpenGL (`LIBGL_ALWAYS_SOFTWARE=1`)
+  and libcamera's CPU debayer (`LIBCAMERA_SOFTISP_MODE=cpu`) show no lines.
+- **Known upstream, not fixed yet.** None of these is merged as of
+  2026-12-11, and Fedora ships libcamera 0.7.2-2:
+  - Christian Murphy, "libcamera: shaders: Snap unpacked Bayer sampling to
+    texel centres" (2026-08-30);
+  - Ray Strode, "libcamera: software_isp: debayer_egl: Fix texture sampling
+    steps" (2026-10-29,
+    [patchwork 28702](https://patchwork.libcamera.org/patch/28702/)).
+    Reviewers note that on its own it breaks the packed-Bayer shader;
+  - Firas Sharary, "libcamera: shaders: bayer_unpacked: Sample at texel
+    centres" (2026-11-15,
+    [patchwork 28909](https://patchwork.libcamera.org/patch/28909/)).
+    Strode and Sharary describe their fixes as complementary.
+
+Check after any libcamera update (quit Snapshot completely first; it keeps
+running in the background and holds the camera):
+
+```fish
+scripts/gpu-lines-test.sh                                  # FAIL = lines still there
+env LIBCAMERA_SOFTISP_MODE=cpu scripts/gpu-lines-test.sh   # the CPU debayer, for comparison
+```
+
+**Workaround (deliberately not installed):** run the debayer on the CPU for
+PipeWire. libcamera runs inside WirePlumber. This removes the lines, but it
+measured 84% of one core instead of 11% while streaming 1920×1080 (still
+28.9 fps), and costs nothing while the camera is off. The drop-in below is
+untested:
+
+```fish
+mkdir -p ~/.config/systemd/user/wireplumber.service.d
+printf '[Service]\nEnvironment=LIBCAMERA_SOFTISP_MODE=cpu\n' > ~/.config/systemd/user/wireplumber.service.d/softisp-cpu.conf
+systemctl --user daemon-reload; systemctl --user restart pipewire wireplumber
+# undo:
+rm ~/.config/systemd/user/wireplumber.service.d/softisp-cpu.conf
+systemctl --user daemon-reload; systemctl --user restart pipewire wireplumber
+```
 
 ## Troubleshooting
 - DKMS build log: `/var/lib/dkms/ipu7-snoop/1.0/build/make.log`
