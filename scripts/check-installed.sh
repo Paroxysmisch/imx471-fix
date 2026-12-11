@@ -85,7 +85,10 @@ else
     fail "no PCI device is bound to intel-ipu7 (probe failed or driver not loaded)"
 fi
 probe_log=$(journalctl -k -b --no-pager 2>/dev/null | grep -E 'intel-ipu7 .*(failed|error)' || true)
-if [[ -n $probe_log ]]; then
+if [[ -n $probe_log && -n $bound ]]; then
+    note "intel-ipu7 reported errors earlier this boot, but the device is bound now (a later probe succeeded):"
+    while IFS= read -r line; do printf '        %s\n' "$line"; done <<<"$probe_log"
+elif [[ -n $probe_log ]]; then
     fail "intel-ipu7 reported errors this boot:"
     while IFS= read -r line; do printf '        %s\n' "$line"; done <<<"$probe_log"
     if grep -q 'firmware' <<<"$probe_log"; then
