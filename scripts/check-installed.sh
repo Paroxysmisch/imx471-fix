@@ -68,12 +68,31 @@ for m in "${DKMS_MODULES[@]}"; do
     fi
     taint=$(</sys/module/"$mod"/taint)
     # Out-of-tree (DKMS) modules carry taint flag O; Fedora's own do not.
+    # (E as well means the signature could not be checked against an
+    # enrolled key: expected with Secure Boot off and the DKMS key unenrolled.)
     if [[ $taint == *O* ]]; then
         pass "$mod is loaded and is the out-of-tree (DKMS) build (taint '$taint')"
     elif kernel_matches_dkms_regex "$KREL"; then
         fail "$mod is loaded but is Fedora's in-tree build. Did you reboot after installing?"
     fi
 done
+
+info "3b. IPU7 device probe"
+bound=$(compgen -G '/sys/bus/pci/drivers/intel-ipu7/0000:*' || true)
+if [[ -n $bound ]]; then
+    pass "IPU7 PCI device bound to intel-ipu7 ($(basename -- "$bound"))"
+else
+    fail "no PCI device is bound to intel-ipu7 (probe failed or driver not loaded)"
+fi
+probe_log=$(journalctl -k -b --no-pager 2>/dev/null | grep -E 'intel-ipu7 .*(failed|error)' || true)
+if [[ -n $probe_log ]]; then
+    fail "intel-ipu7 reported errors this boot:"
+    while IFS= read -r line; do printf '        %s\n' "$line"; done <<<"$probe_log"
+    if grep -q 'firmware' <<<"$probe_log"; then
+        note "Firmware failure: the module was probably loaded from the initramfs, which has no IPU7 firmware."
+        note "Re-run 'sudo ./install.sh' (it installs $DRACUT_CONF and rebuilds the initramfs), then reboot."
+    fi
+fi
 
 info "4. Secure Boot"
 if command -v mokutil >/dev/null && mokutil --sb-state 2>/dev/null | grep -q 'SecureBoot enabled'; then
