@@ -19,6 +19,9 @@ DKMS_CONF="$PROJECT_ROOT/dkms/dkms.conf"
 DEPMOD_CONF_SRC="$PROJECT_ROOT/dkms/depmod.conf"
 FEDORA_SOURCE_RECORD="$PROJECT_ROOT/src/FEDORA-SOURCE"
 
+# Line separating our provenance note from the verbatim upstream patch.
+PATCH_NOTE_END="# ==== END OF NOTE: everything below is the unmodified download ===="
+
 info() { printf '==> %s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -34,6 +37,21 @@ require_non_root() {
 # require_cmd <command> <package-that-provides-it>
 require_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "'$1' not found. Install it with: sudo dnf install $2"
+}
+
+# Print the upstream part of the stored patch (everything after the note).
+patch_body() {
+    [[ -f $PATCH_FILE ]] || die "$PATCH_FILE_REL not found; run scripts/fetch-patch.sh"
+    grep -qxF "$PATCH_NOTE_END" "$PATCH_FILE" || die "$PATCH_FILE_REL has no provenance note end marker"
+    sed "1,/^$(sed 's/[][\.*^$/]/\\&/g' <<<"$PATCH_NOTE_END")\$/d" "$PATCH_FILE"
+}
+
+# Check that the stored patch body is byte-identical to the verified download.
+verify_patch_file() {
+    local actual
+    actual=$(patch_body | sha256sum | cut -d' ' -f1)
+    [[ $actual == "$PATCH_SHA256" ]] ||
+        die "$PATCH_FILE_REL body SHA-256 is $actual, expected $PATCH_SHA256 (config.env)"
 }
 
 # Running kernel without the architecture suffix, e.g. 7.3.8-200.fc44
