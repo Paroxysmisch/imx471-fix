@@ -63,13 +63,19 @@ if [[ $DO_DKMS -eq 1 ]]; then
     info "installing depmod override $DEPMOD_CONF"
     install -D -m 0644 "$DEPMOD_CONF_SRC" "$DEPMOD_CONF"
 
-    # Start from a clean slate so a re-run picks up any source changes.
-    if [[ -d /var/lib/dkms/$DKMS_NAME/$DKMS_VERSION ]]; then
-        info "removing previously installed $DKMS_NAME/$DKMS_VERSION from all kernels"
-        dkms remove "$DKMS_NAME/$DKMS_VERSION" --all
-    fi
+    # Start from a clean slate so a re-run picks up source changes, and so an
+    # older version (from before a DKMS_VERSION bump) does not linger.
+    for vdir in /var/lib/dkms/"$DKMS_NAME"/*/; do
+        [[ -d $vdir ]] || continue
+        v=$(basename -- "$vdir")
+        [[ $v == kernel-* || $v == source ]] && continue
+        info "removing previously installed $DKMS_NAME/$v from all kernels"
+        dkms remove "$DKMS_NAME/$v" --all
+    done
+    for d in /usr/src/"$DKMS_NAME"-*; do
+        if [[ -e $d ]]; then rm -rf "$d"; fi
+    done
     info "copying driver source to $DKMS_SRC"
-    rm -rf "$DKMS_SRC"
     mkdir -p "$DKMS_SRC"
     cp -R "$SRC_DIR/." "$DKMS_SRC/"
     install -m 0644 "$DKMS_CONF" "$DKMS_SRC/dkms.conf"
