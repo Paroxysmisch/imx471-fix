@@ -23,6 +23,17 @@ mapfile -t scripts < <(git ls-files --cached --others --exclude-standard -- '*.s
 info "shellcheck ($("$SHELLCHECK" --version | sed -n 's/^version: //p')) on: ${scripts[*]}"
 "$SHELLCHECK" -x -P SCRIPTDIR -s bash "${scripts[@]}"
 
+mapfile -t pyfiles < <(git ls-files --cached --others --exclude-standard -- '*.py')
+if [[ ${#pyfiles[@]} -gt 0 ]]; then
+    RUFF=$(command -v ruff || true)
+    if [[ -z $RUFF && -x $HOME/.local/share/venvs/shellcheck/bin/ruff ]]; then
+        RUFF=$HOME/.local/share/venvs/shellcheck/bin/ruff
+    fi
+    [[ -n $RUFF ]] || die "ruff not found (pip install --user ruff, or into the shellcheck venv)"
+    info "ruff on: ${pyfiles[*]}"
+    "$RUFF" check --select E,F,W,B --line-length 120 "${pyfiles[@]}"
+fi
+
 if [[ -f $DKMS_CONF ]]; then
     info "checking generated files against config.env"
     check_rendered

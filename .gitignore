@@ -39,3 +39,7 @@ modules.order
 *.crt
 mok.pub
 /var/
+
+# Python bytecode
+__pycache__/
+*.pyc
