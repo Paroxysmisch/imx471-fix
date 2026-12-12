@@ -149,11 +149,13 @@ for fd in /proc/[0-9]*/fd/*; do
     pid=${pid%%/*}
     comm=$(cat "/proc/$pid/comm" 2>/dev/null || echo "?")
     case $comm in wireplumber|pipewire) continue ;; esac
+    # The optional denoise service opens the camera through libcamera itself.
+    grep -qa 'imx471_denoise.py' "/proc/$pid/cmdline" 2>/dev/null && continue
     hogs+="$pid ($comm) holds $target"$'\n'
 done
 hogs=$(sort -u <<<"$hogs" | sed '/^$/d')
 if [[ -z $hogs ]]; then
-    pass "no app other than PipeWire/WirePlumber holds /dev/video*"
+    pass "no app other than PipeWire/WirePlumber (or the denoise service) holds /dev/video*"
 else
     while IFS= read -r line; do note "$line"; done <<<"$hogs"
     note "If the camera is 'busy' elsewhere, quit these. Browsers: scripts/browser-pipewire.sh; Cheese: scripts/cheese-pw-v4l2.sh"
@@ -183,6 +185,22 @@ if [[ $CAMERA -eq 1 ]]; then
     fi
 else
     note "skipped; run with --camera (close camera apps first)"
+fi
+
+info "7b. optional GPU-denoised virtual camera"
+if systemctl --user cat "$DENOISE_SERVICE" >/dev/null 2>&1; then
+    if systemctl --user is-active --quiet "$DENOISE_SERVICE"; then
+        pass "$DENOISE_SERVICE is active"
+    else
+        fail "$DENOISE_SERVICE is installed but not running (journalctl --user -u $DENOISE_SERVICE)"
+    fi
+    if pw-dump 2>/dev/null | grep -q "\"node.name\": \"$DENOISE_NODE_NAME\""; then
+        pass "PipeWire camera '$DENOISE_NODE_DESCRIPTION' is available"
+    else
+        fail "PipeWire camera '$DENOISE_NODE_DESCRIPTION' ($DENOISE_NODE_NAME) not found"
+    fi
+else
+    note "not installed (optional: scripts/denoise-install.sh)"
 fi
 
 info "8. by eye"
