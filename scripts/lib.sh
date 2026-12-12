@@ -116,6 +116,21 @@ omit_drivers+="$names "
 EOF
 }
 
+# systemd EnvironmentFile for the denoise service. Values are single-quoted
+# (no escape processing), which keeps the backslash in DENOISE_LIBCAMERA_ID.
+render_denoise_env() {
+    local k
+    echo "# Generated from config.env by scripts/denoise-install.sh. Do not edit by hand."
+    for k in DENOISE_LIBCAMERA_ID DENOISE_NATIVE_SIZE DENOISE_SOURCE_NODE DENOISE_SHARED_SIZE \
+             DENOISE_NODE_NAME DENOISE_NODE_DESCRIPTION DENOISE_WIDTH DENOISE_HEIGHT DENOISE_FPS \
+             DENOISE_FORMAT DENOISE_STRENGTH DENOISE_STOP_DELAY; do
+        [[ ${!k} != *\'* ]] || die "$k must not contain a single quote"
+        printf "%s='%s'\n" "$k" "${!k}"
+    done
+    # libcamera logs a lot at INFO; keep the journal readable.
+    printf "%s='%s'\n" LIBCAMERA_LOG_LEVELS '*:ERROR'
+}
+
 render_udev_rule() {
     cat <<EOF
 # Generated from config.env by scripts/render.sh. Do not edit by hand.
