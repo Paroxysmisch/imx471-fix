@@ -189,6 +189,14 @@ fi
 
 info "7b. optional GPU-denoised virtual camera"
 if systemctl --user cat "$DENOISE_SERVICE" >/dev/null 2>&1; then
+    # Enabled = linked into pipewire.service.wants, like WirePlumber, so it
+    # starts with PipeWire at every login.
+    if [[ $(systemctl --user is-enabled "$DENOISE_SERVICE" 2>/dev/null) == enabled ]] &&
+        systemctl --user show pipewire.service -p Wants --value | grep -qw "$DENOISE_SERVICE"; then
+        pass "$DENOISE_SERVICE is enabled and wanted by pipewire.service (starts at login)"
+    else
+        fail "$DENOISE_SERVICE will not start at login (re-run scripts/denoise-install.sh)"
+    fi
     if systemctl --user is-active --quiet "$DENOISE_SERVICE"; then
         pass "$DENOISE_SERVICE is active"
     else

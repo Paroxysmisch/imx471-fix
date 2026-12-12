@@ -370,6 +370,14 @@ libcamerasrc (native 1920x1088, RGBA)  -- or, if the camera is busy, the shared 
   -> copy to ordinary memory -> pipewiresink "Front Camera (denoised)"
 ```
 
+It **starts automatically at every login**. The installer enables it into
+`pipewire.service.wants`, the same mechanism Fedora uses for WirePlumber, so
+whenever PipeWire starts (socket-activated, right at login) the service
+starts too. `PartOf=pipewire.service` restarts it with PipeWire, and
+`Restart=on-failure` brings it back after a crash. It's a per-user service:
+it runs while you're logged in, which is when PipeWire and camera apps run
+anyway. `scripts/check-installed.sh` (step 7b) checks this.
+
 ```fish
 scripts/denoise-install.sh          # install/update + start (as your user)
 scripts/denoise-install.sh --undo   # stop + remove
@@ -390,7 +398,7 @@ Measured on this laptop (2026-12-12):
 | row/column line artefacts | yes at most sizes (see below) | none (native input) |
 | frame rate | ~29 fps | ~29 fps (Firefox: 79–85 frames in 3 s) |
 | CPU while in use | ~11% of a core (libcamera in WirePlumber) | 23% of a core in total, including libcamera |
-| CPU while idle | 0 | 0 (camera off) |
+| CPU while idle | 0 | ~1% of a core (camera off; the once-a-second `pw-link` check) |
 
 How it behaves:
 - **On demand.** The real camera (and its LED) runs only while an app is
