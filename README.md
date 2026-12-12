@@ -168,6 +168,8 @@ scripts/stale-lines-test.sh raw-capture test for stale cache lines (the dashes)
 scripts/gpu-lines-test.sh  test for libcamera's GPU-debayer line artefacts (known issue)
 scripts/browser-pipewire.sh  make Zen/Firefox profiles use the PipeWire camera (--undo)
 scripts/cheese-pw-v4l2.sh  per-user Cheese launcher that runs it under pw-v4l2 (--undo)
+scripts/denoise-install.sh optional GPU-denoised virtual camera, user service (--undo)
+denoise/                   the virtual camera program and its systemd user unit
 scripts/lint.sh            shellcheck everything + generated-file check
 work/                      downloads, extracted trees, builds (git-ignored)
 ```
@@ -354,6 +356,68 @@ too.** WirePlumber's log then says
 - Other V4L2-only apps can be started the same way: `pw-v4l2 <app>`.
 - Both scripts change only your user's files; no root is needed.
 
+## Optional: GPU-denoised virtual camera
+libcamera 0.7.2's software ISP has no noise reduction. As of 2026-12, two
+upstream proposals for its GPU shader are unmerged: Milan Zamazal's RFC
+"Denoising while debayering" and Róbert Božik's temporal noise reduction.
+This optional user service adds a second camera, **"Front Camera
+(denoised)"**, that apps can choose instead of "Built-in Front Camera":
+
+```
+libcamerasrc (native 1920x1088, RGBA)  -- or, if the camera is busy, the shared PipeWire node
+  -> vapostproc: RGBA -> NV12, scale to 1280x720         (Intel GPU, VA-API)
+  -> vapostproc denoise=48 -> RGBA                       (Intel GPU, motion-adaptive)
+  -> copy to ordinary memory -> pipewiresink "Front Camera (denoised)"
+```
+
+```fish
+scripts/denoise-install.sh          # install/update + start (as your user)
+scripts/denoise-install.sh --undo   # stop + remove
+journalctl --user -u imx471-denoise # its log
+```
+It needs `libcamera-gstreamer` (`sudo dnf install libcamera-gstreamer`) plus
+packages that were already installed here: `pipewire-gstreamer`,
+`gstreamer1-plugins-bad-free` and `libva-intel-media-driver`. Settings
+(strength, size, names) are the `DENOISE_*` values in `config.env`; re-run the
+installer after changing them.
+
+Measured on this laptop (2026-12-12):
+
+| | real camera | denoised camera |
+|---|---|---|
+| luma noise (median frame-to-frame σ) | 3.66 | 1.08 |
+| colour noise (B−G σ) | 17.2 | 5.8 |
+| row/column line artefacts | yes at most sizes (see below) | none (native input) |
+| frame rate | ~29 fps | ~29 fps (Firefox: 79–85 frames in 3 s) |
+| CPU while in use | ~11% of a core (libcamera in WirePlumber) | 23% of a core in total, including libcamera |
+| CPU while idle | 0 | 0 (camera off) |
+
+How it behaves:
+- **On demand.** The real camera (and its LED) runs only while an app is
+  linked to the virtual camera, and stops 3 s after the last one leaves. The
+  service checks for links once a second with `pw-link`, and keeps the camera
+  listed with a black frame per second.
+- **Native input avoids libcamera's line artefacts.** PipeWire's libcamera
+  node only offers standard sizes up to 1920×1080, and every one of them makes
+  libcamera's GPU scale, which leaves row or column lines (see the known issue
+  below; 1600×900 has a column line at x=960). The service therefore opens
+  the camera itself with `libcamerasrc` at 1920×1088, and the Intel video
+  unit does the scaling, which is clean.
+- **Trade-off: exclusive while active.** While the denoised camera uses the
+  native input, an app that opens "Built-in Front Camera" fails ("busy").
+  The other way round, if an app already uses the real camera, the denoised
+  camera falls back to sharing it through PipeWire: at 1600×900, or at
+  whatever size that app chose. Both directions are tested.
+- Why it's built this way: VA's denoise does nothing on RGB input, so it
+  needs NV12. Firefox's PipeWire capture drops frames left in GPU (VA) memory
+  and rejects NV12, so frames are copied out and sent as RGBA.
+  `pw-dump --monitor` cost 24% of a core while streaming, which is why it
+  polls `pw-link` instead.
+- `pipewiresink` prints one harmless
+  `gst_caps_is_equal: assertion 'GST_IS_CAPS (caps1)' failed` at startup.
+  It's a pipewire-gstreamer quirk that also shows with a bare
+  `appsrc ! pipewiresink`.
+
 ## Known issue: two thin horizontal lines (libcamera, not fixed here)
 After the driver fix, two faint, fixed, bluish horizontal lines may remain
 across the picture, at about 22% and 67% of the height in the Camera app.
@@ -365,6 +429,10 @@ Diagnosed on 2026-12-11:
   Snapshot asks for 1920×1080, and the GPU shader then samples the wrong
   Bayer row at a few positions (rows 240 and 720 of 1080). At 1920×1088 there
   are no lines; at 640×480 there's one every 15 rows.
+- **Columns too.** Some sizes get vertical lines instead: 1600×900 has a
+  strong one at x=960. `scripts/gpu-lines-test.sh` checks both directions.
+  The optional denoised camera above avoids all of them by using the native
+  size.
 - **Only on the hardware GPU.** Software OpenGL (`LIBGL_ALWAYS_SOFTWARE=1`)
   and libcamera's CPU debayer (`LIBCAMERA_SOFTISP_MODE=cpu`) show no lines.
 - **Known upstream, not fixed yet.** None of these is merged as of
