@@ -521,11 +521,18 @@ Measured on the denoised camera (2026-12-15, same room and lights; noise in
 | mid-tone G/R, G/B (1.00 = neutral) | 1.17, 1.69 | 1.01, 1.01 | 1.01, 1.03 |
 | pixels clipped to white | 27% | 8% | 8% |
 | luma noise / colour (B−G) noise | (1.08 / 5.8 on 12-12) | 0.99 / 4.28 (no denoising) | 0.24 / 0.45 |
-| CPU while in use | 23% of a core | 23% of a core (+ VA-API) | 11% of a core |
+| CPU while in use | 23% of a core | 23% of a core (+ VA-API) | 10–17% of a core |
 | row/column line artefacts at 1280×720, 1600×900, 1920×1080 | yes, unless native size | none | none |
 
 The middle column's noise was measured with `cam` at 1920×1088 without
 denoising; the others on the node at 1280×720.
+
+CPU figures on this laptop's hybrid CPU vary between sessions, probably
+depending on whether the work lands on performance or efficiency cores. The
+same build measured 10–11% one afternoon and 16–17% that evening. Compare
+builds back to back: patch 0003 measured 17% with and without it, and its
+GPU cost is about 0.16 ms per frame (3.27 → 3.43 ms in libcamera's debayer
+benchmark).
 
 The colour matrix in `imx471.yaml` roughly doubles whatever cast 0.7.2
 leaves (G/B 1.31 without it, 1.64 with it). With master the cast is gone
