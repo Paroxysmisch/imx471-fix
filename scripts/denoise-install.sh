@@ -93,7 +93,9 @@ systemctl --user restart "$DENOISE_SERVICE"
 
 # Wait for the virtual camera node to appear.
 for _ in $(seq 1 20); do
-    if pw-dump 2>/dev/null | grep -q "\"node.name\": \"$DENOISE_NODE_NAME\""; then
+    # Not grep -q: it would exit at the first match, pw-dump would get SIGPIPE
+    # writing the rest, and pipefail would turn that into a failure.
+    if pw-dump 2>/dev/null | grep -F "\"node.name\": \"$DENOISE_NODE_NAME\"" >/dev/null; then
         info "'$DENOISE_NODE_DESCRIPTION' is available; pick it in your app's camera list"
         systemctl --user --no-pager --lines=5 status "$DENOISE_SERVICE" | sed 's/^/        /'
         exit 0
