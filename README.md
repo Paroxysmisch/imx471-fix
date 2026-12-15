@@ -426,9 +426,18 @@ How it behaves:
   unit does the scaling, which is clean.
 - **Trade-off: exclusive while active.** While the denoised camera uses the
   native input, an app that opens "Built-in Front Camera" fails ("busy").
-  The other way round, if an app already uses the real camera, the denoised
-  camera falls back to sharing it through PipeWire: at 1600×900, or at
-  whatever size that app chose. Both directions are tested.
+  The other way round, while another app uses the built-in camera, the
+  denoised camera shares it through PipeWire, with Fedora's libcamera
+  colours (green with 0.7.2). It switches back to the native input as soon
+  as that app lets go. If the camera is still busy when the denoised camera
+  starts (a browser that just closed the built-in camera, or WirePlumber
+  releasing it), it retries every second for up to 10 s, showing black,
+  before sharing. Before 2026-12-15 it shared at the first "busy" and never
+  switched back, so opening Google Meet in Zen (which opened the built-in
+  camera first) left it green until the service restarted. Tested with
+  GStreamer consumers: shared while another app streams, then native within
+  a second of it quitting; and native after about 4 s of retries while
+  `cam` held the camera.
 - Why it's built this way: VA's denoise does nothing on RGB input, so it
   needs NV12. Firefox's PipeWire capture drops frames left in GPU (VA) memory
   and rejects NV12, so frames are copied out and sent as RGBA.

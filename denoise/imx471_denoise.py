@@ -22,8 +22,16 @@ and pass through Intel's VA-API video processor on the GPU:
   ==> appsrc -> pipewiresink (mode=provide)
 
 When nothing is linked, the real camera is stopped (privacy LED off) and the
-node is kept alive with one black frame per second. Links to the node are
-polled once a second with `pw-link`, which costs well under 1% of a core.
+node is kept alive with one black frame per second. Links are polled once a
+second with `pw-link`, which costs well under 1% of a core.
+
+Choosing the input: shared only while another app uses the PipeWire libcamera
+node (its colours come from Fedora's libcamera). Otherwise native: if the
+camera is still busy (e.g. a browser just let go of the built-in camera, or
+WirePlumber has not released it yet), retry every second for up to
+NATIVE_RETRIES seconds, with black frames meanwhile, before falling back to
+shared. In shared mode, switch back to native as soon as no other app uses
+the libcamera node any more.
 
 Frames are copied out of GPU (VA) memory into ordinary memory before they
 are handed to PipeWire: Firefox's PipeWire capture (libwebrtc) drops frames
@@ -77,6 +85,7 @@ REQUIRED = (
 )
 # GStreamer formats that libcamerasrc's GPU debayer outputs
 LIBCAMERA_FORMATS = ("RGBA", "RGBx", "BGRA", "BGRx")
+NATIVE_RETRIES = 10             # seconds of retrying a busy camera before sharing
 SENSOR_VARS = (                  # optional; all or none
     "DENOISE_SENSOR_NAME_GLOB",       # V4L2 subdevice name of the sensor, e.g. imx471*
     "DENOISE_SENSOR_NATIVE_CTRLS",    # v4l2-ctl --set-ctrl value while the native input runs
@@ -152,6 +161,9 @@ class VirtualCamera:
         self.cam_mode = None         # "native" or "shared"
         self.reported_input = False
         self.consumers = 0
+        self.others = 0              # links from the libcamera node to other apps
+        self.native_failures = 0     # consecutive busy failures of the native input
+        self.retry_timer = None
         self.stop_timer = None
         self.black = self._black_frame(fmt, w, h)
         self._build_output()
@@ -240,12 +252,28 @@ class VirtualCamera:
             + "! appsink name=sink emit-signals=true sync=false max-buffers=2 drop=true"
         )
 
+    def _input_node_name(self):
+        return self.cfg["DENOISE_NODE_NAME"] + "-input"
+
+    def _want_camera(self):
+        """Start the camera with the right input, unless it runs or a retry is pending."""
+        if self.cam is not None or self.retry_timer is not None or self.consumers == 0:
+            return
+        if self.others > 0:
+            self._start_camera("shared")
+        else:
+            self._start_camera("native")
+
     def _start_camera(self, mode="native"):
         if self.cam is not None:
             return
         cam = Gst.parse_launch(self._camera_desc(mode))
         if mode == "native":
             cam.get_by_name("src").set_property("camera-name", self.cfg["DENOISE_LIBCAMERA_ID"])
+        else:
+            props = Gst.Structure.new_empty("props")
+            props.set_value("node.name", self._input_node_name())
+            cam.get_by_name("src").set_property("stream-properties", props)
         self.reported_input = False
         self.cam_mode = mode
         cam.get_by_name("sink").connect("new-sample", self._on_sample)
@@ -254,7 +282,7 @@ class VirtualCamera:
         bus.connect("message::error", self._on_camera_error)
         self.cam = cam
         cam.set_state(Gst.State.PLAYING)
-        log(f"consumer connected: camera started ({mode} input)")
+        log(f"camera starting ({mode} input)")
 
     def _on_sample(self, sink):
         sample = sink.emit("pull-sample")
@@ -262,6 +290,8 @@ class VirtualCamera:
             return Gst.FlowReturn.OK
         if not self.reported_input:
             self.reported_input = True
+            if self.cam_mode == "native":
+                self.native_failures = 0
             if self.cam_mode == "native" and self.cfg["sensor"]:
                 s = self.cfg["sensor"]
                 set_sensor_ctrls(s["DENOISE_SENSOR_NAME_GLOB"], s["DENOISE_SENSOR_NATIVE_CTRLS"])
@@ -288,17 +318,28 @@ class VirtualCamera:
         mode, started = self.cam_mode, self.reported_input
         self._stop_camera()
         if mode == "native" and not started:
-            # Typically: the camera is in use by another app through PipeWire.
-            log(f"native input unavailable ({err.message}); using the shared PipeWire input")
-            if self.consumers > 0:
-                self._start_camera("shared")
+            # The camera is busy: another app, or WirePlumber still holding it.
+            self.native_failures += 1
+            if self.others == 0 and self.native_failures < NATIVE_RETRIES:
+                if self.native_failures == 1:
+                    log(f"native input busy ({err.message}); retrying every second")
+                self._schedule_retry(1)
+            else:
+                log(f"native input unavailable ({err.message}); using the shared PipeWire input")
+                self.native_failures = 0
+                if self.consumers > 0:
+                    self._start_camera("shared")
             return
         log(f"camera pipeline error ({mode}): {err.message} ({dbg}); retrying in 3 s")
-        GLib.timeout_add_seconds(3, self._retry)
+        self._schedule_retry(3)
+
+    def _schedule_retry(self, seconds):
+        if self.retry_timer is None:
+            self.retry_timer = GLib.timeout_add_seconds(seconds, self._retry)
 
     def _retry(self):
-        if self.consumers > 0:
-            self._start_camera()
+        self.retry_timer = None
+        self._want_camera()
         return False
 
     def _stop_camera(self):
@@ -318,29 +359,50 @@ class VirtualCamera:
         self.stop_timer = None
         if self.consumers == 0:
             self._stop_camera()
+            self.native_failures = 0
+            if self.retry_timer is not None:
+                GLib.source_remove(self.retry_timer)
+                self.retry_timer = None
         return False
 
     # ---- consumer tracking: poll `pw-link -l -o` once a second -----------
     # (`pw-dump --monitor` was tried first: while a camera streams it emits a
     # constant flood of updates, and parsing them cost ~24% of a core.)
     def _count_links(self):
+        """(links from our node, links from the libcamera node to other apps)"""
         try:
             out = subprocess.run(["pw-link", "--links", "--output"], capture_output=True,
                                  text=True, timeout=2, check=False).stdout
         except (OSError, subprocess.TimeoutExpired) as e:
             log(f"pw-link failed: {e}")
-            return self.consumers
-        prefix = self.cfg["DENOISE_NODE_NAME"] + ":"
-        n, ours = 0, False
+            return self.consumers, self.others
+        ours_prefix = self.cfg["DENOISE_NODE_NAME"] + ":"
+        source_prefix = self.cfg["DENOISE_SOURCE_NODE"] + ":"
+        input_prefix = self._input_node_name() + ":"
+        n = others = 0
+        port = ""
         for line in out.splitlines():
             if not line.startswith(" "):           # a port line, e.g. "node:output_0"
-                ours = line.startswith(prefix)
-            elif ours and "|->" in line:           # a link from that port
-                n += 1
-        return n
+                port = line
+            elif "|->" in line:                    # a link from that port
+                target = line.split("|->", 1)[1].strip()
+                if port.startswith(ours_prefix):
+                    n += 1
+                elif port.startswith(source_prefix) and not target.startswith(input_prefix):
+                    others += 1
+        return n, others
 
     def _poll(self):
-        self._update_consumers(self._count_links())
+        n, others = self._count_links()
+        if others != self.others:
+            log(f"other apps using the built-in camera: {self.others} -> {others}")
+            self.others = others
+            if others == 0 and self.cam is not None and self.cam_mode == "shared":
+                log("built-in camera free again; switching back to the native input")
+                self._stop_camera()
+                self.native_failures = 0
+        self._update_consumers(n)
+        self._want_camera()
         return True
 
     def _update_consumers(self, n):
@@ -352,7 +414,7 @@ class VirtualCamera:
             if self.stop_timer is not None:
                 GLib.source_remove(self.stop_timer)
                 self.stop_timer = None
-            self._start_camera()
+            self._want_camera()
         elif self.stop_timer is None:
             delay_ms = int(self.cfg["DENOISE_STOP_DELAY"] * 1000)
             self.stop_timer = GLib.timeout_add(delay_ms, self._delayed_stop)
