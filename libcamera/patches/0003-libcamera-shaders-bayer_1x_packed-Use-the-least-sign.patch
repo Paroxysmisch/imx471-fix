@@ -1,0 +1,98 @@
+From 8d3955427373c40b53f9781f750e37a27d7ef4fa Mon Sep 17 00:00:00 2001
+From: Yash Shah <yashshah00@outlook.com>
+Date: Tue, 15 Dec 2026 19:33:17 +0000
+Subject: [PATCH 3/3] libcamera: shaders: bayer_1x_packed: Use the least
+ significant bits
+
+The packed Bayer shader only reads the byte holding the 8 most
+significant bits of each pixel and ignores the byte with the least
+significant bits of the group. Besides losing two (RAW10P) or four
+(RAW12P) bits of precision, truncating lowers every value by 1.5 codes
+(RAW10P) on average. After black level subtraction this acts as a black
+level that is too high. Since the AWB gains then multiply what is left,
+the colour with the largest gain loses the most in dark areas: on an
+IMX471 under fluorescent light (blue gain ~1.7), black and dark grey
+surfaces turned olive green.
+
+Fetch the LS byte of each pixel's group as well and add the pixel's
+bits. The result stays on the same scale as the MS byte alone, so the
+black level and the rest of the shader are unchanged.
+
+Measured on the IMX471 (RAW10P, 1920x1088): a dark monitor that is
+neutral in the raw data (same G/R and G/B as the wall next to it) went
+from RGB 23.4/30.8/18.7 to 28.3/29.1/29.7 without CCM, LSC or
+denoising. Column means show no 4-pixel periodicity.
+---
+ src/libcamera/shaders/bayer_1x_packed.frag | 36 ++++++++++++++++++++--
+ 1 file changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/src/libcamera/shaders/bayer_1x_packed.frag b/src/libcamera/shaders/bayer_1x_packed.frag
+index e6133407..5060d483 100644
+--- a/src/libcamera/shaders/bayer_1x_packed.frag
++++ b/src/libcamera/shaders/bayer_1x_packed.frag
+@@ -44,14 +44,27 @@ precision highp float;
+  * If fract(X) > THRESHOLD_H then the next byte contains the LS bits
+  * of the pixel values and needs to be skipped.
+  */
++/*
++ * GROUP - bytes per group of pixels; the last byte of a group holds the LS
++ * bits of its pixels, LSB_SCALE - 2^(LS bits per pixel),
++ * LSB_NORM - weight of one LS bit, so that MS byte / 255 + bits * LSB_NORM is
++ * the full-precision value on the same scale as the MS byte alone (and as
++ * the black level).
++ */
+ #if defined(RAW10P)
+ #define BPP		1.25
+ #define THRESHOLD_L	0.14
+ #define THRESHOLD_H	0.64
++#define GROUP		5.0
++#define LSB_SCALE	4.0
++#define LSB_NORM	(1.0 / 1020.0)
+ #elif defined(RAW12P)
+ #define BPP		1.5
+ #define THRESHOLD_L	0.27
+ #define THRESHOLD_H	0.27
++#define GROUP		3.0
++#define LSB_SCALE	16.0
++#define LSB_NORM	(1.0 / 4080.0)
+ #else
+ #error Invalid raw format
+ #endif
+@@ -75,6 +88,25 @@ uniform float contrastExp;
+ uniform sampler2D lsc_tex;
+ #endif
+ 
++/*
++ * Fetch the pixel whose MS byte is at (x, y), x being a whole multiple of
++ * tex_step.x, and add its LS bits from the last byte of its group. Using the
++ * MS byte alone truncates the value, which loses precision and lowers it by
++ * 1.5 (RAW10P) codes on average: after black level subtraction and AWB, dark
++ * areas then turn green, as the colour with the largest gain loses the most.
++ */
++float fetch_pixel(float x, float y)
++{
++	float msb = texture2D(tex_y, vec2(x, y)).r;
++	float i = floor(x / tex_step.x + 0.5);
++	float k = mod(i, GROUP);
++	float lsbByte = floor(texture2D(tex_y, vec2((i - k + GROUP - 1.0) * tex_step.x, y)).r * 255.0 + 0.5);
++	float scale = dot(vec4(1.0, LSB_SCALE, LSB_SCALE * LSB_SCALE, LSB_SCALE * LSB_SCALE * LSB_SCALE),
++			  vec4(equal(vec4(k), vec4(0.0, 1.0, 2.0, 3.0))));
++	float bits = mod(floor(lsbByte / scale), LSB_SCALE);
++	return msb + bits * LSB_NORM;
++}
++
+ float apply_contrast(float value)
+ {
+ 	// Apply simple S-curve
+@@ -203,9 +235,9 @@ void main(void)
+ 	 *   patterns.z = (A0 + A1 + B0 + B1) / 4.0
+ 	 *   patterns.w = (D0 + D1 + D2 + D3) / 4.0
+ 	 */
+-	#define fetch(x, y) texture2D(tex_y, vec2(x, y)).r
++	#define fetch(x, y) fetch_pixel(x, y)
+ 
+-	float C = texture2D(tex_y, center_bytes).r;
++	float C = fetch_pixel(center_bytes.x, center_bytes.y);
+ 	vec4 patterns = vec4(
+ 		fetch(center_bytes.x, ycoords[0]),	/* A0: (0,-1) */
+ 		fetch(xcoords[0], center_bytes.y),	/* B0: (-1,0) */

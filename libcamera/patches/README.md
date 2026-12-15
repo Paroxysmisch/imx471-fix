@@ -7,6 +7,7 @@ of `LIBCAMERA_COMMIT` (see `config.env`) by `scripts/libcamera-build.sh`.
 |---|---|
 | 0001 | debayer_egl: optional spatio-temporal denoising pass (debayer 1:1 into a texture, denoise against a ping-pong history texture, scale into the output) |
 | 0002 | ipa softisp: `Denoise` algorithm, strength from the tuning file and sensor gain |
+| 0003 | shaders: bayer_1x_packed: use the 2 least significant bits of packed RAW10 (and 4 of RAW12). Without them, values are truncated by 1.5 codes on average and dark areas turn olive green |
 
 They are our own work, not posted upstream.
 

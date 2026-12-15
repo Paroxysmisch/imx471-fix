@@ -1,7 +1,7 @@
-From 3f3949c635ac50ef38158b2b94e012ea755aa8dd Mon Sep 17 00:00:00 2001
+From 3ff304fab28ecd279e77a1261c1fb56f2f4667c5 Mon Sep 17 00:00:00 2001
 From: Yash Shah <yashshah00@outlook.com>
 Date: Tue, 15 Dec 2026 15:47:11 +0000
-Subject: [PATCH 2/2] ipa: softisp: Add a Denoise algorithm
+Subject: [PATCH 2/3] ipa: softisp: Add a Denoise algorithm
 
 Fill in the DebayerParams denoising parameters from the tuning file:
 sigma (output luma noise at unity gain, in 8-bit units), temporal,
@@ -14,7 +14,6 @@ Example:
   - Denoise:
       sigma: 3.0
       temporal: 0.25
-
 ---
  src/ipa/softisp/algorithms/denoise.cpp | 95 ++++++++++++++++++++++++++
  src/ipa/softisp/algorithms/denoise.h   | 43 ++++++++++++

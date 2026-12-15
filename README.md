@@ -170,7 +170,7 @@ scripts/browser-pipewire.sh  make Zen/Firefox profiles use the PipeWire camera (
 scripts/cheese-pw-v4l2.sh  per-user Cheese launcher that runs it under pw-v4l2 (--undo)
 scripts/denoise-install.sh optional GPU-denoised virtual camera, user service (--undo)
 scripts/libcamera-build.sh optional private libcamera master build for it (--force, --undo)
-libcamera/patches/         our libcamera patches (GPU denoising), applied with git am
+libcamera/patches/         our libcamera patches (GPU denoising, packed-Bayer precision), applied with git am
 libcamera/imx471-softisp.yaml  tuning file for the private build (adds Denoise)
 denoise/                   the virtual camera program and its systemd user unit
 scripts/lint.sh            shellcheck everything + generated-file check
@@ -495,6 +495,15 @@ libcamera has no noise reduction, so the private build adds it
 2. **ipa softisp: a `Denoise` algorithm.** It sets the strength from the
    tuning file (`sigma`, `temporal`, `spatialLuma`, `spatialChroma`) and
    scales `sigma` with the square root of the sensor gain.
+3. **shaders: bayer_1x_packed: use the least significant bits.** Since 0.8
+   the soft ISP reads the IPU7's packed RAW10 (faster, and it avoids
+   corrupt unpacked frames on IPU6/7). The packed shader only used each
+   pixel's top 8 bits, which truncates values by 1.5 codes on average. That
+   acts like too high a black level, and blue (white-balance gain ~1.7)
+   loses the most, so black screens and dark grey came out olive green. A
+   dark frame confirmed the sensor's black level is exactly 64 in all four
+   channels. A dark monitor that's neutral in raw went from RGB
+   23.4/30.8/18.7 to 28.3/29.1/29.7.
 
 With the private build installed, the service asks `libcamerasrc` for
 1280×720 directly and skips VA-API. VA-API is still used for the shared
