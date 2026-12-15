@@ -169,6 +169,8 @@ scripts/gpu-lines-test.sh  test for libcamera's GPU-debayer line artefacts (know
 scripts/browser-pipewire.sh  make Zen/Firefox profiles use the PipeWire camera (--undo)
 scripts/cheese-pw-v4l2.sh  per-user Cheese launcher that runs it under pw-v4l2 (--undo)
 scripts/denoise-install.sh optional GPU-denoised virtual camera, user service (--undo)
+scripts/libcamera-build.sh optional private libcamera master build for it (--force, --undo)
+libcamera/patches/         our libcamera patches, applied with git am (none yet)
 denoise/                   the virtual camera program and its systemd user unit
 scripts/lint.sh            shellcheck everything + generated-file check
 work/                      downloads, extracted trees, builds (git-ignored)
@@ -357,7 +359,8 @@ too.** WirePlumber's log then says
 - Both scripts change only your user's files; no root is needed.
 
 ## Optional: GPU-denoised virtual camera
-libcamera 0.7.2's software ISP has no noise reduction. As of 2026-12, two
+libcamera's software ISP has no noise reduction: not in 0.7.2, and not in
+master as of 2026-12-15, where its TODO lists denoising as "WIP". Two
 upstream proposals for its GPU shader are unmerged: Milan Zamazal's RFC
 "Denoising while debayering" and Róbert Božik's temporal noise reduction.
 This optional user service adds a second camera, **"Front Camera
@@ -425,6 +428,53 @@ How it behaves:
   `gst_caps_is_equal: assertion 'GST_IS_CAPS (caps1)' failed` at startup.
   It's a pipewire-gstreamer quirk that also shows with a bare
   `appsrc ! pipewiresink`.
+
+## Optional: newer libcamera for the denoised camera (fixes the green tint)
+With Fedora's libcamera 0.7.2 the picture is green and the bright areas burn
+out. Its soft-ISP white balance (grey world) also counts clipped pixels. Those
+have lost their colour, so they pull the gains towards "no correction". Here
+about 30% of the raw green pixels clip under the ceiling lights. The fix,
+"software_isp: Exclude saturated pixels from AWB statistics", is in libcamera
+0.8.0. Fedora 44 doesn't have 0.8 (as of 2026-12-15, only Fedora 46 does).
+
+`scripts/libcamera-build.sh` builds upstream master at `LIBCAMERA_COMMIT`
+(0.8.0 + 72 commits, including the reworked exposure control), plus any
+patches in `libcamera/patches/`. It installs into
+`~/.local/share/imx471-fix/libcamera` with `libcamera/imx471.yaml` as its
+tuning file. 0.8 renamed the IPA from `simple` to `softisp`, so the file goes
+in `etc/libcamera/ipa/softisp/` there. Nothing system-wide changes. 0.8
+changes the library ABI, and PipeWire's camera plugin is built against 0.7,
+so **only the denoised camera uses it**. "Built-in Front Camera" (and the
+denoised camera's shared fallback) stay on Fedora's 0.7.2.
+
+```fish
+sudo dnf install meson ninja-build libyaml-devel python3-jinja2 python3-ply systemd-devel gstreamer1-devel gstreamer1-plugins-base-devel libevent-devel
+scripts/libcamera-build.sh            # ~20 s on this laptop; skips if up to date
+scripts/denoise-install.sh            # point the service at it
+scripts/libcamera-build.sh --undo     # remove it (then re-run denoise-install.sh)
+```
+`denoise-install.sh` sets `LD_LIBRARY_PATH`, `GST_PLUGIN_PATH_1_0` and its
+own `GST_REGISTRY_1_0` for the service. The private `libcamerasrc` wins over
+Fedora's; the service logs which one it loaded.
+
+Sensor controls: the newer exposure control sets `vertical_blanking` itself
+and leaves its value behind. At 1× digital gain it also uses twice the
+exposure for the same brightness, which means less noise. So while the native
+input runs, the service sets `digital_gain=256` (`DENOISE_NATIVE_DIGITAL_GAIN`).
+When it stops, and when the service starts, it restores the udev values
+(1528/512) that Fedora's 0.7.2 needs.
+
+Measured on the denoised camera (2026-12-15, same room and lights):
+
+| | Fedora 0.7.2 | master cc00c969 |
+|---|---|---|
+| mid-tone G/R, G/B (1.00 = neutral) | 1.17, 1.69 | 1.01, 1.01 |
+| pixels clipped to white | 27% | 8% |
+| CPU while in use | 23% of a core | 23% of a core |
+
+The colour matrix in `imx471.yaml` roughly doubles whatever cast 0.7.2
+leaves (G/B 1.31 without it, 1.64 with it). With master the cast is gone
+either way, so the matrix stays as it is.
 
 ## Known issue: two thin horizontal lines (libcamera, not fixed here)
 After the driver fix, two faint, fixed, bluish horizontal lines may remain

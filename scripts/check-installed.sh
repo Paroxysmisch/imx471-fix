@@ -211,6 +211,25 @@ else
     note "not installed (optional: scripts/denoise-install.sh)"
 fi
 
+info "7c. optional private libcamera build (for the denoise service)"
+if libcamera_private_installed; then
+    if grep -qxF "commit $LIBCAMERA_COMMIT" "$LIBCAMERA_STAMP"; then
+        pass "$LIBCAMERA_PREFIX is built from $LIBCAMERA_COMMIT"
+    else
+        fail "$LIBCAMERA_PREFIX is not built from LIBCAMERA_COMMIT (re-run scripts/libcamera-build.sh)"
+    fi
+    denoise_env="${XDG_CONFIG_HOME:-$HOME/.config}/imx471-fix/denoise.env"
+    if [[ -f $denoise_env ]]; then
+        if grep -qxF "LD_LIBRARY_PATH='$LIBCAMERA_PREFIX/lib'" "$denoise_env"; then
+            pass "the denoise service is configured to use it"
+        else
+            fail "the denoise service does not use it (re-run scripts/denoise-install.sh)"
+        fi
+    fi
+else
+    note "not installed (optional: scripts/libcamera-build.sh)"
+fi
+
 info "8. by eye"
 note "Open the Camera app (Snapshot), wave a hand quickly: there should be no blue/orange horizontal dashes."
 note "If PipeWire has not been restarted since installing: systemctl --user restart pipewire wireplumber"
