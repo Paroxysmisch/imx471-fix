@@ -171,7 +171,8 @@ scripts/cheese-pw-v4l2.sh  per-user Cheese launcher that runs it under pw-v4l2 (
 scripts/denoise-install.sh optional GPU-denoised virtual camera, user service (--undo)
 scripts/libcamera-build.sh optional private libcamera master build for it (--force, --undo)
 libcamera/patches/         our libcamera patches (GPU denoising, packed-Bayer precision), applied with git am
-libcamera/imx471-softisp.yaml  tuning file for the private build (adds Denoise)
+libcamera/imx471-softisp.yaml  tuning file for the private build (Denoise, Lsc, exposure target)
+scripts/lsc-calibrate.sh   flat-field lens shading calibration (--refit); uses scripts/lsc_fit.py
 denoise/                   the virtual camera program and its systemd user unit
 scripts/lint.sh            shellcheck everything + generated-file check
 work/                      downloads, extracted trees, builds (git-ignored)
@@ -537,6 +538,33 @@ benchmark).
 The colour matrix in `imx471.yaml` roughly doubles whatever cast 0.7.2
 leaves (G/B 1.31 without it, 1.64 with it). With master the cast is gone
 either way, so the matrix stays as it is.
+
+### Lens shading and exposure (private build only)
+`libcamera/imx471-softisp.yaml` also has:
+
+- **Lens shading correction (`Lsc`).** In raw, the corners get only 17% of
+  the centre's light. That's centred lens vignetting, stronger left and
+  right because of the 16:9 crop; colour also shifts ~7% towards the edges.
+  `scripts/lsc-calibrate.sh` measures it from a flat field: 3–4 sheets of
+  white paper held flat over the lens, facing the ceiling lights. It then
+  writes a 17×17 table between markers in the tuning file. Brightness
+  falloff is corrected 80% (`LSC_LUMA_STRENGTH`) and colour fully. On the
+  flat field, corners went from 48% to 83% of the centre's brightness.
+  `--refit` recomputes the table from the saved capture
+  (`work/lsc-flat.npz`) without the paper.
+  **To do:** the committed table predates a fix in the fitting script
+  (colour was lost in the 18 corner cells that hit the ×3.98 gain limit,
+  which tints the extreme corners green). Run `scripts/lsc-calibrate.sh`
+  once more with the paper, then `scripts/libcamera-build.sh`.
+- **Exposure target 0.30** (`relativeLuminanceTarget`, libipa default
+  0.16). The soft ISP meters the whole frame, so the ceiling lights pulled
+  faces dark. With 0.30, the lower centre of the frame went from 61 to 84
+  (of 255), and the clipped area from 11% to 23%.
+
+```fish
+scripts/lsc-calibrate.sh    # paper over the lens first; ~20 s
+scripts/libcamera-build.sh  # installs the tuning file into the private prefix
+```
 
 ## Known issue: two thin horizontal lines (libcamera, not fixed here)
 **Fedora's 0.7.2 only.** libcamera master at `LIBCAMERA_COMMIT` passes
