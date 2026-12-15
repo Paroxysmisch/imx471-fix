@@ -1,0 +1,687 @@
+From 5b0297c32c3e254e35af6aefddd0a581f4658cb4 Mon Sep 17 00:00:00 2001
+From: Yash Shah <yashshah00@outlook.com>
+Date: Tue, 15 Dec 2026 15:47:11 +0000
+Subject: [PATCH 1/2] libcamera: software_isp: debayer_egl: Add spatio-temporal
+ denoising
+
+The soft ISP has no noise reduction. Add an optional denoising pass to
+the GPU debayer, enabled when DebayerParams::denoiseSigma is non-zero.
+
+With denoising, a frame takes three passes:
+
+1. Debayer 1:1 at the input size into an RGBA stage texture.
+2. Denoise the stage texture into one of two history textures, reading
+   the other one as the previous output:
+   - luma: 3x3 bilateral filter;
+   - chroma: 5x5 taps at a 2 pixel step, weighted by distance and luma
+     similarity so that colour does not bleed across edges;
+   - temporal: recursive average with the previous output, falling back
+     to the current frame where the local luma mean or the chroma change
+     by more than the noise explains, to avoid trails.
+3. Scale into the output buffer with the same geometry as before,
+   averaging four bilinear taps when downscaling.
+
+Taps stay two pixels inside the image, as the debayer's outermost pixels
+have wrong colours. The output is dithered by half a code so that the
+8-bit history does not get stuck near the true value.
+
+The passes are set up on first use; if that fails, debayering continues
+without denoising. Without denoising the single-pass path is unchanged.
+
+Measured on an IMX471 (1920x1088, static scene, 30 fps): frame-to-frame
+luma noise 0.99 -> 0.28 and B-G noise 4.28 -> 0.37 (8-bit units), with
+no change in CPU use.
+
+---
+ .../internal/software_isp/debayer_params.h    |   5 +
+ src/libcamera/shaders/denoise.frag            |  99 ++++++
+ src/libcamera/shaders/meson.build             |   2 +
+ src/libcamera/shaders/scale.frag              |  25 ++
+ src/libcamera/software_isp/debayer.cpp        |  30 ++
+ src/libcamera/software_isp/debayer_egl.cpp    | 289 +++++++++++++++---
+ src/libcamera/software_isp/debayer_egl.h      |  51 +++-
+ 7 files changed, 461 insertions(+), 40 deletions(-)
+ create mode 100644 src/libcamera/shaders/denoise.frag
+ create mode 100644 src/libcamera/shaders/scale.frag
+
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index 300c3f2d..41fb76e0 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -50,6 +50,11 @@ struct DebayerParams {
+ 	}();
+ 	alignas(4) LscLookupTable lscLut = identityLscLut;
+ 	uint64_t lscLutVersion = 0;
++
++	float denoiseSigma = 0.0f;
++	float denoiseTemporal = 1.0f;
++	float denoiseSpatialLuma = 0.0f;
++	float denoiseSpatialChroma = 0.0f;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/libcamera/shaders/denoise.frag b/src/libcamera/shaders/denoise.frag
+new file mode 100644
+index 00000000..d0b56f41
+--- /dev/null
++++ b/src/libcamera/shaders/denoise.frag
+@@ -0,0 +1,99 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Spatio-temporal denoising of the debayered image
++ *
++ * Runs on the debayered, gamma-encoded image, where shot noise has a roughly
++ * constant standard deviation (sigma) across brightness levels.
++ *
++ * - Luma: 3x3 bilateral filter (range weight 2 sigma).
++ * - Chroma (RGB minus luma): 5x5 taps at a step of 2 pixels, weighted by
++ *   distance and by luma similarity, so colour does not bleed across edges.
++ * - Temporal: recursive average with the previous output. The weight of the
++ *   current frame rises from 'temporal' to 1 where the local luma mean or
++ *   the chroma differ from the previous output by more than the noise can
++ *   explain, so moving areas do not leave trails.
++ * - Taps are clamped to stay 2 pixels inside the image: the debayer's
++ *   outermost pixels have wrong colours, and must not spread inwards.
++ * - The result is dithered by +-0.5/255 so that the 8-bit history does not
++ *   get stuck within a few codes of the true value.
++ */
++
++#ifdef GL_ES
++precision highp float;
++#endif
++
++varying vec2 textureOut;
++
++uniform sampler2D cur_tex;
++uniform sampler2D prev_tex;
++uniform vec2 texel;
++uniform vec3 luma_weights;
++uniform float sigma;
++uniform float temporal;
++uniform float spatial_luma;
++uniform float spatial_chroma;
++uniform float history_valid;
++uniform float seed;
++
++float hash(vec2 p)
++{
++	return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
++}
++
++void main(void)
++{
++	vec2 lo = 2.5 * texel;
++	vec2 hi = vec2(1.0) - 2.5 * texel;
++	vec3 c = texture2D(cur_tex, textureOut).rgb;
++	float yc = dot(c, luma_weights);
++
++	float s = max(sigma, 1.0 / 1024.0);
++	float invLuma = 1.0 / (8.0 * s * s);		/* 2 sigma */
++	float invChroma = 1.0 / (18.0 * s * s);		/* 3 sigma */
++
++	float ySum = 0.0;
++	float yWeight = 0.0;
++	float yMean = 0.0;
++	float pMean = 0.0;
++	for (int j = -1; j <= 1; j++) {
++		for (int i = -1; i <= 1; i++) {
++			vec2 pos = clamp(textureOut + vec2(float(i), float(j)) * texel, lo, hi);
++			float y = dot(texture2D(cur_tex, pos).rgb, luma_weights);
++			float d = y - yc;
++			float w = exp(-d * d * invLuma);
++			ySum += w * y;
++			yWeight += w;
++			yMean += y;
++			pMean += dot(texture2D(prev_tex, pos).rgb, luma_weights);
++		}
++	}
++	yMean /= 9.0;
++	pMean /= 9.0;
++	float ys = mix(yc, ySum / yWeight, spatial_luma);
++
++	vec3 cSum = vec3(0.0);
++	float cWeight = 0.0;
++	for (int j = -2; j <= 2; j++) {
++		for (int i = -2; i <= 2; i++) {
++			vec2 off = vec2(float(i), float(j));
++			vec3 p = texture2D(cur_tex, clamp(textureOut + 2.0 * off * texel, lo, hi)).rgb;
++			float y = dot(p, luma_weights);
++			float d = y - ys;
++			float w = exp(-dot(off, off) * (4.0 / 18.0) - d * d * invChroma);
++			cSum += w * (p - y);
++			cWeight += w;
++		}
++	}
++	vec3 cs = mix(c - yc, cSum / cWeight, spatial_chroma);
++	vec3 spatial = vec3(ys) + cs;
++
++	vec3 prev = texture2D(prev_tex, textureOut).rgb;
++	float dy = abs(yMean - pMean);
++	float dc = length(cs - (prev - dot(prev, luma_weights)));
++	float motion = smoothstep(s, 2.5 * s, max(dy, 0.5 * dc));
++	float a = history_valid > 0.5 ? mix(temporal, 1.0, motion) : 1.0;
++
++	vec3 o = mix(prev, spatial, a);
++	o += (hash(gl_FragCoord.xy + seed) - 0.5) / 255.0;
++	gl_FragColor = vec4(o, 1.0);
++}
+diff --git a/src/libcamera/shaders/meson.build b/src/libcamera/shaders/meson.build
+index c409ff9b..6fa1a175 100644
+--- a/src/libcamera/shaders/meson.build
++++ b/src/libcamera/shaders/meson.build
+@@ -6,7 +6,9 @@ shader_files = files([
+     'bayer_1x_packed.frag',
+     'bayer_unpacked.frag',
+     'bayer_unpacked.vert',
++    'denoise.frag',
+     'identity.vert',
++    'scale.frag',
+ ])
+ 
+ # Generate header from shaders
+diff --git a/src/libcamera/shaders/scale.frag b/src/libcamera/shaders/scale.frag
+new file mode 100644
+index 00000000..da26a107
+--- /dev/null
++++ b/src/libcamera/shaders/scale.frag
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Scale an RGB texture to the output size
++ *
++ * Bilinear taps at +-tap_offset average the source footprint of an output
++ * pixel when downscaling. With a zero offset and a 1:1 scale it is a copy.
++ */
++
++#ifdef GL_ES
++precision highp float;
++#endif
++
++varying vec2 textureOut;
++
++uniform sampler2D src_tex;
++uniform vec2 tap_offset;
++
++void main(void)
++{
++	vec3 c = texture2D(src_tex, textureOut + vec2(-tap_offset.x, -tap_offset.y)).rgb +
++		 texture2D(src_tex, textureOut + vec2(tap_offset.x, -tap_offset.y)).rgb +
++		 texture2D(src_tex, textureOut + vec2(-tap_offset.x, tap_offset.y)).rgb +
++		 texture2D(src_tex, textureOut + vec2(tap_offset.x, tap_offset.y)).rgb;
++	gl_FragColor = vec4(c * 0.25, 1.0);
++}
+diff --git a/src/libcamera/software_isp/debayer.cpp b/src/libcamera/software_isp/debayer.cpp
+index 4f665900..3d549986 100644
+--- a/src/libcamera/software_isp/debayer.cpp
++++ b/src/libcamera/software_isp/debayer.cpp
+@@ -84,6 +84,36 @@ namespace libcamera {
+  * \brief Incremented on each \a lscLut change
+  */
+ 
++/**
++ * \var DebayerParams::denoiseSigma
++ * \brief Expected standard deviation of the output luma noise, in the range
++ * [0, 1]
++ *
++ * Sets the thresholds of the denoising filter. A value of 0 disables
++ * denoising. Only the GPU debayer implements denoising.
++ */
++
++/**
++ * \var DebayerParams::denoiseTemporal
++ * \brief Weight of the current frame in static image areas, in the range
++ * (0, 1]
++ *
++ * Lower values average more frames. 1.0 disables temporal denoising. Moving
++ * areas always use the current frame.
++ */
++
++/**
++ * \var DebayerParams::denoiseSpatialLuma
++ * \brief Strength of the edge-preserving spatial luma filter, in the range
++ * [0, 1]
++ */
++
++/**
++ * \var DebayerParams::denoiseSpatialChroma
++ * \brief Strength of the edge-preserving spatial chroma filter, in the range
++ * [0, 1]
++ */
++
+ /**
+  * \class Debayer
+  * \brief Base debayering class
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 33933b11..d9493f46 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -29,6 +29,31 @@
+ 
+ namespace libcamera {
+ 
++namespace {
++
++/* Full-screen quad, drawn as a triangle fan */
++const GLfloat kVertexCoordinates[4][2] = {
++	{ -1.0f, -1.0f },
++	{ -1.0f, +1.0f },
++	{ +1.0f, +1.0f },
++	{ +1.0f, -1.0f },
++};
++
++const GLfloat kTextureCoordinates[4][2] = {
++	{ 0.0f, 0.0f },
++	{ 0.0f, 1.0f },
++	{ 1.0f, 1.0f },
++	{ 1.0f, 0.0f },
++};
++
++/* Texture units used by the denoise and scale passes */
++constexpr GLenum kStageTextureUnit = GL_TEXTURE3;
++constexpr GLint kStageTextureUniform = 3;
++constexpr GLenum kHistoryTextureUnit = GL_TEXTURE4;
++constexpr GLint kHistoryTextureUniform = 4;
++
++} /* namespace */
++
+ /**
+  * \class DebayerEGL
+  * \brief Class for debayering using an EGL Shader
+@@ -153,6 +178,7 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 	 * Tell shaders how to re-order output taking account of how the pixels
+ 	 * are actually stored by EGL.
+ 	 */
++	swapBlue_ = false;
+ 	switch (outputFormat) {
+ 	case formats::ARGB8888:
+ 	case formats::XRGB8888:
+@@ -160,6 +186,7 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 	case formats::ABGR8888:
+ 	case formats::XBGR8888:
+ 		egl_.pushEnv(shaderEnv, "#define SWAP_BLUE");
++		swapBlue_ = true;
+ 		break;
+ 	default:
+ 		LOG(Debayer, Error) << "Unsupported output format";
+@@ -384,8 +411,43 @@ uint32_t DebayerEGL::preferredInputStride(const PixelFormat &inputFormat, const
+ 	return info.stride(size.width, 0, 256);
+ }
+ 
+-void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerParams &params)
++/*
++ * Scale the output size from the native size the algorithm produces for the
++ * input size. Keep the aspect ratio and prefer cropping over black bars. With
++ * \a nativeScale, render 1:1 at the input size instead (into the denoising
++ * stage texture).
++ */
++void DebayerEGL::projectionMatrix(GLfloat matrix[16], bool nativeScale) const
++{
++	GLfloat scale = 1.0f;
++	if (!nativeScale)
++		scale = std::max((GLfloat)outputSize_.width / nativeOutputSize_.width,
++				 (GLfloat)outputSize_.height / nativeOutputSize_.height);
++	GLfloat trans = -(1.0f - scale);
++	const GLfloat m[16] = {
++		scale, 0, 0, 0,
++		0, scale, 0, 0,
++		0, 0, 1, 0,
++		trans, trans, 0, 1
++	};
++	std::copy(std::begin(m), std::end(m), matrix);
++}
++
++void DebayerEGL::setVertexAttributes(GLint vertex, GLint texture)
++{
++	glEnableVertexAttribArray(vertex);
++	glVertexAttribPointer(vertex, 2, GL_FLOAT, GL_TRUE,
++			      2 * sizeof(GLfloat), kVertexCoordinates);
++	glEnableVertexAttribArray(texture);
++	glVertexAttribPointer(texture, 2, GL_FLOAT, GL_TRUE,
++			      2 * sizeof(GLfloat), kTextureCoordinates);
++}
++
++void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerParams &params,
++					 bool nativeScale)
+ {
++	glUseProgram(programId_);
++
+ 	/*
+ 	 * Raw Bayer 8-bit, and packed raw Bayer 10-bit/12-bit formats
+ 	 * are stored in a GL_LUMINANCE texture. The texture width is
+@@ -397,43 +459,11 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	GLfloat Step[] = { static_cast<float>(bytesPerPixel_) / (inputConfig_.stride - 1),
+ 			   1.0f / (height_ - 1) };
+ 	GLfloat Stride = (GLfloat)width_ / (shaderStridePixels_ / bytesPerPixel_);
+-	/*
+-	 * Scale the output size from the native size the algorithm produces for
+-	 * the input size. Keep the aspect ratio and prefer cropping over black
+-	 * bars.
+-	 */
+-	GLfloat scale = std::max((GLfloat)outputSize_.width / nativeOutputSize_.width,
+-				 (GLfloat)outputSize_.height / nativeOutputSize_.height);
+-	GLfloat trans = -(1.0f - scale);
+-	GLfloat projMatrix[] = {
+-		scale, 0, 0, 0,
+-		0, scale, 0, 0,
+-		0, 0, 1, 0,
+-		trans, trans, 0, 1
+-	};
+-	/* Static const coordinates */
+-	static const GLfloat vcoordinates[4][2] = {
+-		{ -1.0f, -1.0f },
+-		{ -1.0f, +1.0f },
+-		{ +1.0f, +1.0f },
+-		{ +1.0f, -1.0f },
+-	};
+-	static const GLfloat tcoordinates[4][2] = {
+-		{ 0.0f, 0.0f },
+-		{ 0.0f, 1.0f },
+-		{ 1.0f, 1.0f },
+-		{ 1.0f, 0.0f },
+-	};
+-
+-	/* vertexIn - bayer_8.vert */
+-	glEnableVertexAttribArray(attributeVertex_);
+-	glVertexAttribPointer(attributeVertex_, 2, GL_FLOAT, GL_TRUE,
+-			      2 * sizeof(GLfloat), vcoordinates);
++	GLfloat projMatrix[16];
++	projectionMatrix(projMatrix, nativeScale);
+ 
+-	/* textureIn - bayer_8.vert */
+-	glEnableVertexAttribArray(attributeTexture_);
+-	glVertexAttribPointer(attributeTexture_, 2, GL_FLOAT, GL_TRUE,
+-			      2 * sizeof(GLfloat), tcoordinates);
++	/* vertexIn and textureIn - bayer_8.vert */
++	setVertexAttributes(attributeVertex_, attributeTexture_);
+ 
+ 	/*
+ 	 * Set the sampler2D to the respective texture unit for each texutre
+@@ -606,13 +636,20 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
+ 	if (!eglImageOut)
+ 		return -ENOMEM;
+ 
+-	egl_.attachTextureToFBO(*eglImageOut);
+-	setShaderVariableValues(*eglImageIn, params);
++	bool denoise = params.denoiseSigma > 0.0f && initDenoise() == 0;
++	if (!denoise)
++		historyValid_ = false;
++
++	egl_.attachTextureToFBO(denoise ? *stage_ : *eglImageOut);
++	setShaderVariableValues(*eglImageIn, params, denoise);
+ 
+ 	glViewport(0, 0, width_, height_);
+ 	glClear(GL_COLOR_BUFFER_BIT);
+ 	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
+ 
++	if (denoise)
++		denoiseAndScale(*eglImageOut, params);
++
+ 	GLenum err = glGetError();
+ 	if (err != GL_NO_ERROR) {
+ 		LOG(eGL, Error) << "Drawing scene fail " << err;
+@@ -677,6 +714,177 @@ error:
+ 	return;
+ }
+ 
++int DebayerEGL::buildProgram(GLuint &programId, std::span<const unsigned char> vertexShaderData,
++			     std::span<const unsigned char> fragmentShaderData)
++{
++	std::vector<std::string> shaderEnv;
++	GLuint vertexShaderId;
++	GLuint fragmentShaderId;
++
++	egl_.pushEnv(shaderEnv, "#version 100");
++
++	if (egl_.compileVertexShader(vertexShaderId, vertexShaderData, shaderEnv))
++		return -ENODEV;
++	utils::scope_exit vShaderGuard([&] { glDeleteShader(vertexShaderId); });
++
++	if (egl_.compileFragmentShader(fragmentShaderId, fragmentShaderData, shaderEnv))
++		return -ENODEV;
++	utils::scope_exit fShaderGuard([&] { glDeleteShader(fragmentShaderId); });
++
++	if (egl_.linkProgram(programId, vertexShaderId, fragmentShaderId))
++		return -ENODEV;
++
++	return 0;
++}
++
++/*
++ * Set up the denoise and scale passes on first use: their programs and three
++ * RGBA textures of the input size (the debayered stage and two history
++ * frames). On failure, log once and keep debayering without denoising.
++ */
++int DebayerEGL::initDenoise()
++{
++	if (denoiseReady_)
++		return 0;
++	if (denoiseFailed_)
++		return -ENODEV;
++
++	auto fail = [&](const char *what) {
++		LOG(Debayer, Error) << "Denoising disabled: " << what;
++		releaseDenoise();
++		denoiseFailed_ = true;
++		return -ENODEV;
++	};
++
++	if (buildProgram(denoiseProgram_.id, identity_vert, denoise_frag))
++		return fail("denoise shader");
++	if (buildProgram(scaleProgram_.id, identity_vert, scale_frag))
++		return fail("scale shader");
++
++	for (PassProgram *p : { &denoiseProgram_, &scaleProgram_ }) {
++		p->vertex = glGetAttribLocation(p->id, "vertexIn");
++		p->texture = glGetAttribLocation(p->id, "textureIn");
++		p->projMatrix = glGetUniformLocation(p->id, "proj_matrix");
++		p->strideFactor = glGetUniformLocation(p->id, "stride_factor");
++	}
++
++	GLuint id = denoiseProgram_.id;
++	denoiseUniforms_.curTex = glGetUniformLocation(id, "cur_tex");
++	denoiseUniforms_.prevTex = glGetUniformLocation(id, "prev_tex");
++	denoiseUniforms_.texel = glGetUniformLocation(id, "texel");
++	denoiseUniforms_.lumaWeights = glGetUniformLocation(id, "luma_weights");
++	denoiseUniforms_.sigma = glGetUniformLocation(id, "sigma");
++	denoiseUniforms_.temporal = glGetUniformLocation(id, "temporal");
++	denoiseUniforms_.spatialLuma = glGetUniformLocation(id, "spatial_luma");
++	denoiseUniforms_.spatialChroma = glGetUniformLocation(id, "spatial_chroma");
++	denoiseUniforms_.historyValid = glGetUniformLocation(id, "history_valid");
++	denoiseUniforms_.seed = glGetUniformLocation(id, "seed");
++
++	scaleUniforms_.srcTex = glGetUniformLocation(scaleProgram_.id, "src_tex");
++	scaleUniforms_.tapOffset = glGetUniformLocation(scaleProgram_.id, "tap_offset");
++
++	stage_ = std::make_unique<eGLImage>(GL_RGBA, width_, height_, width_ * 4,
++					    kStageTextureUnit, kStageTextureUniform);
++	egl_.createTexture2D(*stage_, nullptr, GL_LINEAR);
++	if (egl_.attachTextureToFBO(*stage_))
++		return fail("stage framebuffer");
++
++	for (auto &h : history_) {
++		h = std::make_unique<eGLImage>(GL_RGBA, width_, height_, width_ * 4,
++					       kHistoryTextureUnit, kHistoryTextureUniform);
++		egl_.createTexture2D(*h, nullptr, GL_LINEAR);
++		if (egl_.attachTextureToFBO(*h))
++			return fail("history framebuffer");
++	}
++
++	GLenum err = glGetError();
++	if (err != GL_NO_ERROR) {
++		LOG(Debayer, Error) << "GL error " << err;
++		return fail("setup");
++	}
++
++	historyIndex_ = 0;
++	historyValid_ = false;
++	denoiseReady_ = true;
++	LOG(Debayer, Info) << "GPU denoising enabled";
++
++	return 0;
++}
++
++void DebayerEGL::releaseDenoise()
++{
++	stage_.reset();
++	for (auto &h : history_)
++		h.reset();
++	for (PassProgram *p : { &denoiseProgram_, &scaleProgram_ }) {
++		if (p->id)
++			glDeleteProgram(p->id);
++		p->id = 0;
++	}
++	denoiseReady_ = false;
++	historyValid_ = false;
++}
++
++/*
++ * Denoise stage_ into the current history texture, reading the other one as
++ * the previous frame, then scale the result into the output buffer.
++ */
++void DebayerEGL::denoiseAndScale(eGLImage &eglImageOut, const DebayerParams &params)
++{
++	eGLImage &target = *history_[historyIndex_];
++	eGLImage &prev = *history_[historyIndex_ ^ 1];
++	GLfloat identity[16];
++	projectionMatrix(identity, true);
++
++	/* Denoise pass */
++	egl_.attachTextureToFBO(target);
++	glUseProgram(denoiseProgram_.id);
++	glActiveTexture(kStageTextureUnit);
++	glBindTexture(GL_TEXTURE_2D, stage_->texture_);
++	glActiveTexture(kHistoryTextureUnit);
++	glBindTexture(GL_TEXTURE_2D, prev.texture_);
++	setVertexAttributes(denoiseProgram_.vertex, denoiseProgram_.texture);
++	glUniformMatrix4fv(denoiseProgram_.projMatrix, 1, GL_FALSE, identity);
++	glUniform1f(denoiseProgram_.strideFactor, 1.0f);
++	glUniform1i(denoiseUniforms_.curTex, kStageTextureUniform);
++	glUniform1i(denoiseUniforms_.prevTex, kHistoryTextureUniform);
++	glUniform2f(denoiseUniforms_.texel, 1.0f / width_, 1.0f / height_);
++	if (swapBlue_)
++		glUniform3f(denoiseUniforms_.lumaWeights, 0.114f, 0.587f, 0.299f);
++	else
++		glUniform3f(denoiseUniforms_.lumaWeights, 0.299f, 0.587f, 0.114f);
++	glUniform1f(denoiseUniforms_.sigma, params.denoiseSigma);
++	glUniform1f(denoiseUniforms_.temporal, params.denoiseTemporal);
++	glUniform1f(denoiseUniforms_.spatialLuma, params.denoiseSpatialLuma);
++	glUniform1f(denoiseUniforms_.spatialChroma, params.denoiseSpatialChroma);
++	glUniform1f(denoiseUniforms_.historyValid, historyValid_ ? 1.0f : 0.0f);
++	glUniform1f(denoiseUniforms_.seed, static_cast<float>(denoiseFrames_++ % 4096) * 0.61803f);
++	glViewport(0, 0, width_, height_);
++	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
++
++	/* Scale pass, with the debayer pass's output geometry */
++	GLfloat projMatrix[16];
++	projectionMatrix(projMatrix, false);
++	GLfloat scale = projMatrix[0];
++	GLfloat tap = scale < 1.0f ? 0.25f / scale : 0.0f;
++
++	egl_.attachTextureToFBO(eglImageOut);
++	glUseProgram(scaleProgram_.id);
++	glActiveTexture(kStageTextureUnit);
++	glBindTexture(GL_TEXTURE_2D, target.texture_);
++	setVertexAttributes(scaleProgram_.vertex, scaleProgram_.texture);
++	glUniformMatrix4fv(scaleProgram_.projMatrix, 1, GL_FALSE, projMatrix);
++	glUniform1f(scaleProgram_.strideFactor, 1.0f);
++	glUniform1i(scaleUniforms_.srcTex, kStageTextureUniform);
++	glUniform2f(scaleUniforms_.tapOffset, tap / width_, tap / height_);
++	glViewport(0, 0, width_, height_);
++	glClear(GL_COLOR_BUFFER_BIT);
++	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
++
++	historyValid_ = true;
++	historyIndex_ ^= 1;
++}
++
+ int DebayerEGL::start()
+ {
+ 	GLint maxTextureImageUnits;
+@@ -714,6 +922,9 @@ void DebayerEGL::stop()
+ 	eglImageLscLookup_.reset();
+ 	lscLutVersion_.reset();
+ 
++	releaseDenoise();
++	denoiseFailed_ = false;
++
+ 	if (programId_)
+ 		glDeleteProgram(programId_);
+ 
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index cbbc6a45..52dbb9ec 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -9,8 +9,10 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <deque>
+ #include <memory>
++#include <span>
+ #include <stdint.h>
+ #include <tuple>
+ #include <vector>
+@@ -66,7 +68,15 @@ private:
+ 	static int getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config);
+ 	int initBayerShaders(PixelFormat inputFormat, PixelFormat outputFormat);
+ 	int getShaderVariableLocations();
+-	void setShaderVariableValues(eGLImage &eGLImageIn, const DebayerParams &params);
++	void setShaderVariableValues(eGLImage &eGLImageIn, const DebayerParams &params,
++				     bool nativeScale);
++	void projectionMatrix(GLfloat matrix[16], bool nativeScale) const;
++	void setVertexAttributes(GLint vertex, GLint texture);
++	int buildProgram(GLuint &programId, std::span<const unsigned char> vertexShaderData,
++			 std::span<const unsigned char> fragmentShaderData);
++	int initDenoise();
++	void releaseDenoise();
++	void denoiseAndScale(eGLImage &eglImageOut, const DebayerParams &params);
+ 	int debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *mappedInputBuffer, std::optional<DmaSyncer> *inputBufferDmaSyncer);
+ 
+ 	eGLImage *getCachedInputFrameBuffer(FrameBuffer *input, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer);
+@@ -119,6 +129,45 @@ private:
+ 	/* Contrast */
+ 	GLint contrastExpUniformDataIn_;
+ 
++	/*
++	 * Denoising: debayer at the native size into stage_, denoise into
++	 * history_[historyIndex_] using the other history texture as the
++	 * previous frame, then scale that into the output buffer.
++	 */
++	struct PassProgram {
++		GLuint id = 0;
++		GLint vertex;
++		GLint texture;
++		GLint projMatrix;
++		GLint strideFactor;
++	};
++	PassProgram denoiseProgram_;
++	PassProgram scaleProgram_;
++	struct {
++		GLint curTex;
++		GLint prevTex;
++		GLint texel;
++		GLint lumaWeights;
++		GLint sigma;
++		GLint temporal;
++		GLint spatialLuma;
++		GLint spatialChroma;
++		GLint historyValid;
++		GLint seed;
++	} denoiseUniforms_;
++	struct {
++		GLint srcTex;
++		GLint tapOffset;
++	} scaleUniforms_;
++	std::unique_ptr<eGLImage> stage_;
++	std::array<std::unique_ptr<eGLImage>, 2> history_;
++	unsigned int historyIndex_ = 0;
++	bool historyValid_ = false;
++	bool denoiseReady_ = false;
++	bool denoiseFailed_ = false;
++	uint32_t denoiseFrames_ = 0;
++	bool swapBlue_ = false;
++
+ 	Size nativeOutputSize_;
+ 	Rectangle window_;
+ 	std::unique_ptr<SwStatsCpu> stats_;

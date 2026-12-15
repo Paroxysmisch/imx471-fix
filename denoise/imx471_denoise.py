@@ -6,16 +6,20 @@ Provides a PipeWire camera node (default "Front Camera (denoised)"). While
 an application is linked to it, frames come from the real libcamera camera
 and pass through Intel's VA-API video processor on the GPU:
 
-  input, RGBA:
-    native  libcamerasrc at the sensor's native 1920x1088, so libcamera does
-            not scale (its GPU scaling leaves thin coloured row/column lines).
-            Needs exclusive use of the camera while active.
-    shared  if the camera is busy (another app uses it through PipeWire),
+  native input (exclusive use of the camera while active), either
+    DENOISE_NATIVE_DENOISER=libcamera: the private libcamera build with our
+            denoising patches; libcamera denoises and scales on the GPU:
+            libcamerasrc at the output size -> appsink
+    DENOISE_NATIVE_DENOISER=vaapi: Fedora's libcamera at the sensor's native
+            DENOISE_NATIVE_SIZE (its GPU scaling leaves thin coloured lines),
+            then VA-API as below
+  shared input, if the camera is busy (another app uses it through PipeWire):
             pipewiresrc on the PipeWire libcamera node at DENOISE_SHARED_SIZE
-            (1600x900 has no row lines but one faint column line).
+            (1600x900 has no row lines but one faint column line), then
     -> vapostproc   RGBA -> NV12 + scale to the output size     (GPU)
     -> vapostproc   denoise=<strength>                          (GPU)
-    -> appsink  ==>  appsrc -> pipewiresink (mode=provide)
+    -> appsink
+  ==> appsrc -> pipewiresink (mode=provide)
 
 When nothing is linked, the real camera is stopped (privacy LED off) and the
 node is kept alive with one black frame per second. Links to the node are
@@ -69,7 +73,10 @@ REQUIRED = (
     "DENOISE_FPS",
     "DENOISE_STRENGTH",          # vapostproc denoise, 0..64
     "DENOISE_STOP_DELAY",        # seconds without consumers before the camera stops
+    "DENOISE_NATIVE_DENOISER",   # "libcamera" or "vaapi", see the module docstring
 )
+# GStreamer formats that libcamerasrc's GPU debayer outputs
+LIBCAMERA_FORMATS = ("RGBA", "RGBx", "BGRA", "BGRx")
 SENSOR_VARS = (                  # optional; all or none
     "DENOISE_SENSOR_NAME_GLOB",       # V4L2 subdevice name of the sensor, e.g. imx471*
     "DENOISE_SENSOR_NATIVE_CTRLS",    # v4l2-ctl --set-ctrl value while the native input runs
@@ -98,6 +105,10 @@ def load_config():
         except ValueError:
             sys.exit(f"{k} must look like 1920x1088")
         c[k] = (iw, ih)
+    if c["DENOISE_NATIVE_DENOISER"] not in ("libcamera", "vaapi"):
+        sys.exit("DENOISE_NATIVE_DENOISER must be libcamera or vaapi")
+    if c["DENOISE_NATIVE_DENOISER"] == "libcamera" and c["DENOISE_FORMAT"] not in LIBCAMERA_FORMATS:
+        sys.exit(f"with the libcamera denoiser, DENOISE_FORMAT must be one of {', '.join(LIBCAMERA_FORMATS)}")
     have = [k for k in SENSOR_VARS if os.environ.get(k)]
     if have and len(have) != len(SENSOR_VARS):
         sys.exit(f"set all or none of: {', '.join(SENSOR_VARS)}")
@@ -200,6 +211,11 @@ class VirtualCamera:
     # ---- camera side: only while consumed -------------------------------
     def _camera_desc(self, mode):
         c = self.cfg
+        w, h, fmt = c["DENOISE_WIDTH"], c["DENOISE_HEIGHT"], c["DENOISE_FORMAT"]
+        if mode == "native" and c["DENOISE_NATIVE_DENOISER"] == "libcamera":
+            # libcamera denoises and scales; see camera-name note below.
+            return (f"libcamerasrc name=src ! video/x-raw,format={fmt},width={w},height={h} "
+                    "! appsink name=sink emit-signals=true sync=false max-buffers=2 drop=true")
         if mode == "native":
             iw, ih = c["DENOISE_NATIVE_SIZE"]
             # camera-name is set on the element after parsing: the parser
@@ -213,7 +229,6 @@ class VirtualCamera:
                    f"client-name={c['DENOISE_NODE_NAME']}-input "
                    f"! video/x-raw,format=RGBA,width={iw},height={ih};"
                    "video/x-raw,format=RGBA,width=1920,height=1080;video/x-raw,format=RGBA ")
-        w, h, fmt = c["DENOISE_WIDTH"], c["DENOISE_HEIGHT"], c["DENOISE_FORMAT"]
         return (
             src
             + "! queue max-size-buffers=2 leaky=downstream "
@@ -255,7 +270,7 @@ class VirtualCamera:
             if st:
                 log(f"camera input negotiated: {st.get_value('format')} "
                     f"{st.get_value('width')}x{st.get_value('height')}")
-        # Copy out of VA memory into ordinary memory (see module docstring).
+        # Copy out of VA/libcamera memory into ordinary memory (see module docstring).
         src = sample.get_buffer()
         ok, info = src.map(Gst.MapFlags.READ)
         if ok:
@@ -352,11 +367,12 @@ class VirtualCamera:
         for sig in (signal.SIGINT, signal.SIGTERM):
             unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self.loop.quit)
         c = self.cfg
+        native = ("libcamera (denoised and scaled by libcamera)" if c["DENOISE_NATIVE_DENOISER"] == "libcamera"
+                  else f"{'x'.join(map(str, c['DENOISE_NATIVE_SIZE']))} + VA-API")
         log(f"virtual camera '{c['DENOISE_NODE_DESCRIPTION']}' ({c['DENOISE_NODE_NAME']}): input native "
-            f"{'x'.join(map(str, c['DENOISE_NATIVE_SIZE']))} or shared {'x'.join(map(str, c['DENOISE_SHARED_SIZE']))}, "
-            "output "
+            f"{native} or shared {'x'.join(map(str, c['DENOISE_SHARED_SIZE']))} + VA-API, output "
             f"{c['DENOISE_WIDTH']}x{c['DENOISE_HEIGHT']}@{c['DENOISE_FPS']} {c['DENOISE_FORMAT']}, "
-            f"denoise={c['DENOISE_STRENGTH']:g}")
+            f"VA-API denoise={c['DENOISE_STRENGTH']:g}")
         self.loop.run()
         self._stop_camera()
         self.out.set_state(Gst.State.NULL)

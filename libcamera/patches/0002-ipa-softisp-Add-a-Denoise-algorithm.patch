@@ -1,0 +1,186 @@
+From 3f3949c635ac50ef38158b2b94e012ea755aa8dd Mon Sep 17 00:00:00 2001
+From: Yash Shah <yashshah00@outlook.com>
+Date: Tue, 15 Dec 2026 15:47:11 +0000
+Subject: [PATCH 2/2] ipa: softisp: Add a Denoise algorithm
+
+Fill in the DebayerParams denoising parameters from the tuning file:
+sigma (output luma noise at unity gain, in 8-bit units), temporal,
+spatialLuma and spatialChroma. Shot noise is roughly constant after
+gamma and grows with the square root of the sensor gain, so sigma is
+scaled by the square root of the gain reported for the last frame.
+
+Example:
+
+  - Denoise:
+      sigma: 3.0
+      temporal: 0.25
+
+---
+ src/ipa/softisp/algorithms/denoise.cpp | 95 ++++++++++++++++++++++++++
+ src/ipa/softisp/algorithms/denoise.h   | 43 ++++++++++++
+ src/ipa/softisp/algorithms/meson.build |  1 +
+ 3 files changed, 139 insertions(+)
+ create mode 100644 src/ipa/softisp/algorithms/denoise.cpp
+ create mode 100644 src/ipa/softisp/algorithms/denoise.h
+
+diff --git a/src/ipa/softisp/algorithms/denoise.cpp b/src/ipa/softisp/algorithms/denoise.cpp
+new file mode 100644
+index 00000000..ebfe5f18
+--- /dev/null
++++ b/src/ipa/softisp/algorithms/denoise.cpp
+@@ -0,0 +1,95 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Spatio-temporal denoising parameters for the GPU debayer
++ */
++
++#include "denoise.h"
++
++#include <algorithm>
++#include <cmath>
++
++#include <libcamera/base/log.h>
++
++namespace libcamera {
++
++namespace ipa::softisp::algorithms {
++
++/**
++ * \class Denoise
++ * \brief Configure the GPU debayer's spatio-temporal denoising filter
++ *
++ * The filter needs to know how strong the noise is. Shot noise is roughly
++ * constant after the gamma curve, and it grows with the square root of the
++ * sensor gain, so the tuning file gives the standard deviation of the output
++ * luma at unity gain and the algorithm scales it with the sensor gain.
++ *
++ * Tuning file parameters, all optional:
++ * - sigma: output luma noise standard deviation at unity gain, in 8-bit
++ *   units (default 3.0)
++ * - temporal: weight of the current frame in static areas, (0, 1]; lower
++ *   averages more frames, 1.0 disables temporal filtering (default 0.25)
++ * - spatialLuma: strength of the edge-preserving luma filter, [0, 1]
++ *   (default 0.5)
++ * - spatialChroma: strength of the edge-preserving chroma filter, [0, 1]
++ *   (default 1.0)
++ *
++ * Denoising is only implemented by the GPU debayer, the CPU debayer ignores
++ * these parameters.
++ */
++
++LOG_DEFINE_CATEGORY(IPASoftIspDenoise)
++
++int Denoise::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++{
++	sigma_ = tuningData["sigma"].get<float>(3.0f);
++	temporal_ = tuningData["temporal"].get<float>(0.25f);
++	spatialLuma_ = tuningData["spatialLuma"].get<float>(0.5f);
++	spatialChroma_ = tuningData["spatialChroma"].get<float>(1.0f);
++
++	if (sigma_ < 0.0f || temporal_ <= 0.0f || temporal_ > 1.0f ||
++	    spatialLuma_ < 0.0f || spatialLuma_ > 1.0f ||
++	    spatialChroma_ < 0.0f || spatialChroma_ > 1.0f) {
++		LOG(IPASoftIspDenoise, Error) << "Invalid denoise tuning parameters";
++		return -EINVAL;
++	}
++
++	LOG(IPASoftIspDenoise, Debug)
++		<< "sigma " << sigma_ << " temporal " << temporal_
++		<< " spatialLuma " << spatialLuma_
++		<< " spatialChroma " << spatialChroma_;
++
++	return 0;
++}
++
++int Denoise::configure([[maybe_unused]] IPAContext &context,
++		       [[maybe_unused]] const IPAConfigInfo &configInfo)
++{
++	gain_ = 1.0;
++	return 0;
++}
++
++void Denoise::prepare([[maybe_unused]] IPAContext &context,
++		      [[maybe_unused]] const uint32_t frame,
++		      [[maybe_unused]] IPAFrameContext &frameContext,
++		      DebayerParams *params)
++{
++	params->denoiseSigma = sigma_ / 255.0f * std::sqrt(std::max(gain_, 1.0));
++	params->denoiseTemporal = temporal_;
++	params->denoiseSpatialLuma = spatialLuma_;
++	params->denoiseSpatialChroma = spatialChroma_;
++}
++
++void Denoise::process([[maybe_unused]] IPAContext &context,
++		      [[maybe_unused]] const uint32_t frame,
++		      IPAFrameContext &frameContext,
++		      [[maybe_unused]] const SwIspStats *stats,
++		      [[maybe_unused]] ControlList &metadata)
++{
++	gain_ = frameContext.sensor.gain;
++}
++
++REGISTER_IPA_ALGORITHM(Denoise, "Denoise")
++
++} /* namespace ipa::softisp::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/softisp/algorithms/denoise.h b/src/ipa/softisp/algorithms/denoise.h
+new file mode 100644
+index 00000000..982163b0
+--- /dev/null
++++ b/src/ipa/softisp/algorithms/denoise.h
+@@ -0,0 +1,43 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Spatio-temporal denoising parameters for the GPU debayer
++ */
++
++#pragma once
++
++#include "algorithm.h"
++#include "ipa_context.h"
++
++namespace libcamera {
++
++namespace ipa::softisp::algorithms {
++
++class Denoise : public Algorithm
++{
++public:
++	Denoise() = default;
++	~Denoise() = default;
++
++	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int configure(IPAContext &context,
++		      const IPAConfigInfo &configInfo) override;
++	void prepare(IPAContext &context,
++		     const uint32_t frame,
++		     IPAFrameContext &frameContext,
++		     DebayerParams *params) override;
++	void process(IPAContext &context, const uint32_t frame,
++		     IPAFrameContext &frameContext,
++		     const SwIspStats *stats,
++		     ControlList &metadata) override;
++
++private:
++	float sigma_;
++	float temporal_;
++	float spatialLuma_;
++	float spatialChroma_;
++	double gain_;
++};
++
++} /* namespace ipa::softisp::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/softisp/algorithms/meson.build b/src/ipa/softisp/algorithms/meson.build
+index d98f4b1f..f966d028 100644
+--- a/src/ipa/softisp/algorithms/meson.build
++++ b/src/ipa/softisp/algorithms/meson.build
+@@ -6,5 +6,6 @@ softisp_ipa_algorithms = files([
+     'agc.cpp',
+     'blc.cpp',
+     'ccm.cpp',
++    'denoise.cpp',
+     'lsc.cpp',
+ ])

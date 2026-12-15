@@ -10,7 +10,7 @@
 # Source:  $LIBCAMERA_SRC_REL   (git clone, detached at LIBCAMERA_COMMIT)
 # Build:   $LIBCAMERA_BUILD_REL
 # Install: ${XDG_DATA_HOME:-~/.local/share}/$LIBCAMERA_PREFIX_SUBDIR
-#          with libcamera/imx471.yaml as its IMX471 tuning file.
+#          with $LIBCAMERA_TUNING_FILE_REL as its IMX471 tuning file.
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
@@ -42,7 +42,7 @@ for p in "${LIBCAMERA_BUILD_PACKAGES[@]}"; do
 done
 [[ ${#missing[@]} -eq 0 ]] || die "missing build packages. Install them with:
   sudo dnf install ${missing[*]}"
-[[ -f $TUNING_FILE ]] || die "$TUNING_FILE_REL not found"
+[[ -f $LIBCAMERA_TUNING_FILE ]] || die "$LIBCAMERA_TUNING_FILE_REL not found"
 
 shopt -s nullglob
 patches=("$LIBCAMERA_PATCH_DIR"/*.patch)
@@ -55,7 +55,7 @@ want_stamp() {
     for p in "${patches[@]}"; do
         printf 'patch %s %s\n' "$(sha256sum <"$p" | cut -d' ' -f1)" "$(basename -- "$p")"
     done
-    printf 'tuning %s\n' "$(sha256sum <"$TUNING_FILE" | cut -d' ' -f1)"
+    printf 'tuning %s\n' "$(sha256sum <"$LIBCAMERA_TUNING_FILE" | cut -d' ' -f1)"
     printf 'meson %s\n' "${LIBCAMERA_MESON_OPTIONS[*]}"
 }
 if [[ $force -eq 0 && -f $LIBCAMERA_STAMP ]] && diff -q "$LIBCAMERA_STAMP" <(want_stamp) >/dev/null; then
@@ -112,7 +112,7 @@ ninja -C "$LIBCAMERA_BUILD" >"$LIBCAMERA_BUILD.ninja.log" 2>&1 ||
 info "installing"
 rm -f -- "$LIBCAMERA_STAMP"
 meson install -C "$LIBCAMERA_BUILD" --quiet
-install -D -m 0644 "$TUNING_FILE" "$ipa_conf_dir/$LIBCAMERA_IPA_NAME/imx471.yaml"
+install -D -m 0644 "$LIBCAMERA_TUNING_FILE" "$ipa_conf_dir/$LIBCAMERA_IPA_NAME/imx471.yaml"
 want_stamp >"$LIBCAMERA_STAMP"
 
 # --- smoke test ------------------------------------------------------------

@@ -20,6 +20,7 @@ DEPMOD_CONF_SRC="$PROJECT_ROOT/dkms/depmod.conf"
 DRACUT_CONF_SRC="$PROJECT_ROOT/dkms/dracut.conf"
 FEDORA_SOURCE_RECORD="$PROJECT_ROOT/src/FEDORA-SOURCE"
 LIBCAMERA_PATCH_DIR="$PROJECT_ROOT/$LIBCAMERA_PATCH_DIR_REL"
+LIBCAMERA_TUNING_FILE="$PROJECT_ROOT/$LIBCAMERA_TUNING_FILE_REL"
 LIBCAMERA_SRC="$PROJECT_ROOT/$LIBCAMERA_SRC_REL"
 LIBCAMERA_BUILD="$PROJECT_ROOT/$LIBCAMERA_BUILD_REL"
 LIBCAMERA_PREFIX="${XDG_DATA_HOME:-$HOME/.local/share}/$LIBCAMERA_PREFIX_SUBDIR"
@@ -143,13 +144,17 @@ render_denoise_env() {
     # libcamera logs a lot at INFO; keep the journal readable.
     env_line LIBCAMERA_LOG_LEVELS '*:ERROR'
     if libcamera_private_installed; then
-        echo "# Native input: private libcamera build (scripts/libcamera-build.sh)"
+        echo "# Native input: private libcamera build (scripts/libcamera-build.sh),"
+        echo "# which denoises and scales on the GPU itself (libcamera/patches/)."
+        env_line DENOISE_NATIVE_DENOISER libcamera
         env_line LD_LIBRARY_PATH "$LIBCAMERA_PREFIX/lib"
         env_line GST_PLUGIN_PATH_1_0 "$LIBCAMERA_PREFIX/lib/gstreamer-1.0"
         env_line GST_REGISTRY_1_0 "$LIBCAMERA_GST_REGISTRY"
         env_line DENOISE_SENSOR_NAME_GLOB "$SENSOR_NAME_GLOB"
         env_line DENOISE_SENSOR_NATIVE_CTRLS "digital_gain=$DENOISE_NATIVE_DIGITAL_GAIN"
         env_line DENOISE_SENSOR_RESTORE_CTRLS "vertical_blanking=$SENSOR_VBLANK,digital_gain=$SENSOR_DIGITAL_GAIN"
+    else
+        env_line DENOISE_NATIVE_DENOISER vaapi
     fi
 }
 
