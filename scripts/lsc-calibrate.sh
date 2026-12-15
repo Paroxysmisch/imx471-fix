@@ -31,7 +31,6 @@ dev=$(find_sensor_subdev) || die "IMX471 sensor subdevice not found"
 get() { v4l2-ctl -d "$dev" --get-ctrl "$1" | awk '{print $2}'; }
 saved_exposure=$(get exposure)
 saved_again=$(get analogue_gain)
-max_exposure=$(v4l2-ctl -d "$dev" --list-ctrls | sed -n 's/.* exposure .*max=\([0-9]*\).*/\1/p')
 restore() {
     v4l2-ctl -d "$dev" --set-ctrl "exposure=$saved_exposure,analogue_gain=$saved_again" || true
     v4l2-ctl -d "$dev" --set-ctrl "vertical_blanking=$SENSOR_VBLANK,digital_gain=$SENSOR_DIGITAL_GAIN" || true
@@ -56,24 +55,31 @@ capture() {
         { tail -3 "$TMP/cam.log"; die "raw capture failed (camera busy?)"; }
 }
 
-v4l2-ctl -d "$dev" --set-ctrl digital_gain=256,analogue_gain=0
-exposure=$saved_exposure
-for _ in 1 2 3 4 5 6; do
-    v4l2-ctl -d "$dev" --set-ctrl "exposure=$exposure"
+# Paper lets little light through: allow long frames (a few fps is fine for
+# a still target), then analogue gain. Averaging and the smooth fit absorb
+# the extra noise. Sony's gain code: gain = 1024 / (1024 - code).
+v4l2-ctl -d "$dev" --set-ctrl "vertical_blanking=$LSC_VBLANK,digital_gain=256,analogue_gain=0"
+max_exposure=$(v4l2-ctl -d "$dev" --list-ctrls | sed -n 's/.* exposure .*max=\([0-9]*\).*/\1/p')
+max_again=$(v4l2-ctl -d "$dev" --list-ctrls | sed -n 's/.* analogue_gain .*max=\([0-9]*\).*/\1/p')
+exposure=$saved_exposure again=0 ok=0
+for _ in 1 2 3 4 5 6 7 8; do
+    v4l2-ctl -d "$dev" --set-ctrl "exposure=$exposure,analogue_gain=$again"
     capture 6
     lvl=$(python3 "$FIT" level "$TMP" "$width" "$height" "$order" "$black")
-    info "exposure $exposure: brightest greens at $(awk -v l="$lvl" 'BEGIN{printf "%.0f", l*100}')% of range"
+    info "exposure $exposure, analogue gain code $again: brightest greens at $(awk -v l="$lvl" 'BEGIN{printf "%.0f", l*100}')% of range"
     if awk -v l="$lvl" 'BEGIN{exit !(l >= 0.55 && l <= 0.85)}'; then
+        ok=1
         break
     fi
-    new=$(awk -v e="$exposure" -v l="$lvl" -v m="$max_exposure" 'BEGIN{n=int(e*0.7/(l>0.01?l:0.01)); if(n<1)n=1; if(n>m)n=m; print n}')
-    if [[ $new -eq $exposure ]]; then
-        awk -v l="$lvl" 'BEGIN{exit !(l >= 0.3 && l < 0.97)}' ||
-            die "cannot reach a usable level at exposure $exposure (too dark or too bright: change the lighting)"
-        break
-    fi
-    exposure=$new
+    # Wanted total change, then exposure first and gain for the rest
+    read -r exposure again < <(awk -v e="$exposure" -v c="$again" -v l="$lvl" -v me="$max_exposure" -v mc="$max_again" 'BEGIN{
+        f = 0.7 / (l > 0.005 ? l : 0.005); g = 1024 / (1024 - c) * e * f;   # exposure x gain wanted
+        ne = (g > me) ? me : int(g); if (ne < 1) ne = 1;
+        ng = g / ne; if (ng < 1) ng = 1;
+        nc = int(1024 - 1024 / ng + 0.5); if (nc > mc) nc = mc; if (nc < 0) nc = 0;
+        print ne, nc }')
 done
+[[ $ok -eq 1 ]] || die "could not reach a usable level (last: exposure $exposure, gain code $again); change the lighting"
 
 info "capturing the flat field (keep still)"
 capture 24

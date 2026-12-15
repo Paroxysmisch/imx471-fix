@@ -95,7 +95,7 @@ def fit(args):
     white = 2 ** BITS - 1 - black
     r, g1, g2, b = planes(img, order)
     if max(np.percentile(p, 99.9) for p in (r, g1, g2, b)) > 0.97 * white:
-        sys.exit("flat field is clipped; lower the exposure")
+        sys.exit("some of the image is clipped: is the paper covering the whole lens? (a flat field never clips here)")
 
     # Sample points in full-resolution pixels -> plane pixels (half resolution)
     xs = (np.arange(GRID) + 0.5) / GRID * w
@@ -109,6 +109,10 @@ def fit(args):
         v = f(X, Y)
         vals[name] = v / f(cx, cy)            # relative to the centre
     vals["g"] = (vals.pop("g1") + vals.pop("g2")) / 2
+    if max(rmss.values()) > 0.05:
+        sys.exit("not a flat field: a smooth surface leaves "
+                 + ", ".join(f"{k} {v * 100:.1f}%" for k, v in rmss.items())
+                 + " unexplained (should be a few %). Is the paper covering the lens evenly?")
 
     if min(v.min() for v in vals.values()) <= 0.05:
         sys.exit("fit went near zero; is the flat field covering the whole image?")
