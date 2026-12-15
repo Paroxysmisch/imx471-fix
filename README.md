@@ -424,6 +424,13 @@ How it behaves:
   below; 1600×900 has a column line at x=960). The service therefore opens
   the camera itself with `libcamerasrc` at 1920×1088, and the Intel video
   unit does the scaling, which is clean.
+- **Default camera.** The node has `priority.session` 1000
+  (`DENOISE_PRIORITY`), higher than the built-in camera's 800, so
+  WirePlumber makes it the default video source (`pw-metadata 0` shows
+  `default.video.source` = `imx471_denoised`). Apps that open the default
+  camera open the denoised one first. Not yet checked: whether Zen/Meet
+  follow PipeWire's default. In Meet, pick "Front Camera (denoised)" once
+  under Settings → Video; Meet remembers it.
 - **Trade-off: exclusive while active.** While the denoised camera uses the
   native input, an app that opens "Built-in Front Camera" fails ("busy").
   The other way round, while another app uses the built-in camera, the

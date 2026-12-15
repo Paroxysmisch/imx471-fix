@@ -74,6 +74,7 @@ REQUIRED = (
     "DENOISE_SOURCE_NODE",       # node.name of the PipeWire libcamera node (shared input)
     "DENOISE_NODE_NAME",         # node.name of the virtual camera
     "DENOISE_NODE_DESCRIPTION",  # name shown in apps
+    "DENOISE_PRIORITY",          # priority.session (the built-in camera has 800)
     "DENOISE_SHARED_SIZE",       # size requested from the PipeWire node, WxH
     "DENOISE_WIDTH",
     "DENOISE_HEIGHT",
@@ -102,7 +103,7 @@ def load_config():
     if missing:
         sys.exit(f"missing environment variables: {', '.join(missing)}")
     c = {k: os.environ[k] for k in REQUIRED}
-    for k in ("DENOISE_WIDTH", "DENOISE_HEIGHT", "DENOISE_FPS"):
+    for k in ("DENOISE_WIDTH", "DENOISE_HEIGHT", "DENOISE_FPS", "DENOISE_PRIORITY"):
         c[k] = int(c[k])
     c["DENOISE_STRENGTH"] = float(c["DENOISE_STRENGTH"])
     c["DENOISE_STOP_DELAY"] = float(c["DENOISE_STOP_DELAY"])
@@ -194,6 +195,7 @@ class VirtualCamera:
             "node.name": self.cfg["DENOISE_NODE_NAME"],
             "node.description": self.cfg["DENOISE_NODE_DESCRIPTION"],
             "node.nick": self.cfg["DENOISE_NODE_DESCRIPTION"],
+            "priority.session": self.cfg["DENOISE_PRIORITY"],
         }.items():
             props.set_value(k, v)
         sink = self.out.get_by_name("sink")

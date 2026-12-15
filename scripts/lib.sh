@@ -137,7 +137,7 @@ render_denoise_env() {
     local k
     echo "# Generated from config.env by scripts/denoise-install.sh. Do not edit by hand."
     for k in DENOISE_LIBCAMERA_ID DENOISE_NATIVE_SIZE DENOISE_SOURCE_NODE DENOISE_SHARED_SIZE \
-             DENOISE_NODE_NAME DENOISE_NODE_DESCRIPTION DENOISE_WIDTH DENOISE_HEIGHT DENOISE_FPS \
+             DENOISE_NODE_NAME DENOISE_NODE_DESCRIPTION DENOISE_PRIORITY DENOISE_WIDTH DENOISE_HEIGHT DENOISE_FPS \
              DENOISE_FORMAT DENOISE_STRENGTH DENOISE_STOP_DELAY; do
         env_line "$k" "${!k}"
     done
