@@ -25,10 +25,18 @@ Frames are copied out of GPU (VA) memory into ordinary memory before they
 are handed to PipeWire: Firefox's PipeWire capture (libwebrtc) drops frames
 that arrive in VA memory, and only accepts RGBA-type formats, not NV12.
 
+Sensor controls (optional, see SENSOR_VARS): the udev rule tunes the sensor
+for Fedora's libcamera. When the native input uses a newer private libcamera
+build, its exposure control works better with other values, so these are set
+once the native stream runs (we then own the camera) and the udev values are
+put back when it stops, and at startup in case a previous run crashed.
+
 All settings come from environment variables (see REQUIRED below), written
 by scripts/denoise-install.sh from config.env.
 """
 
+import fnmatch
+import glob
 import json
 import os
 import signal
@@ -62,6 +70,11 @@ REQUIRED = (
     "DENOISE_STRENGTH",          # vapostproc denoise, 0..64
     "DENOISE_STOP_DELAY",        # seconds without consumers before the camera stops
 )
+SENSOR_VARS = (                  # optional; all or none
+    "DENOISE_SENSOR_NAME_GLOB",       # V4L2 subdevice name of the sensor, e.g. imx471*
+    "DENOISE_SENSOR_NATIVE_CTRLS",    # v4l2-ctl --set-ctrl value while the native input runs
+    "DENOISE_SENSOR_RESTORE_CTRLS",   # ... and the values to put back afterwards
+)
 
 
 def log(msg):
@@ -85,7 +98,35 @@ def load_config():
         except ValueError:
             sys.exit(f"{k} must look like 1920x1088")
         c[k] = (iw, ih)
+    have = [k for k in SENSOR_VARS if os.environ.get(k)]
+    if have and len(have) != len(SENSOR_VARS):
+        sys.exit(f"set all or none of: {', '.join(SENSOR_VARS)}")
+    c["sensor"] = {k: os.environ[k] for k in SENSOR_VARS} if have else None
     return c
+
+
+def set_sensor_ctrls(name_glob, ctrls):
+    """Set V4L2 controls on the sensor subdevice; log and carry on if that fails."""
+    for name_file in sorted(glob.glob("/sys/class/video4linux/v4l-subdev*/name")):
+        try:
+            with open(name_file) as f:
+                name = f.read().strip()
+        except OSError:
+            continue
+        if fnmatch.fnmatch(name, name_glob):
+            dev = "/dev/" + os.path.basename(os.path.dirname(name_file))
+            try:
+                r = subprocess.run(["v4l2-ctl", "-d", dev, "--set-ctrl", ctrls],
+                                   capture_output=True, text=True, timeout=5, check=False)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                log(f"sensor controls {ctrls} on {dev} failed: {e}")
+                return
+            if r.returncode == 0:
+                log(f"sensor controls set: {ctrls} ({dev})")
+            else:
+                log(f"sensor controls {ctrls} on {dev} failed: {r.stderr.strip()}")
+            return
+    log(f"no V4L2 subdevice named {name_glob}; sensor controls not set")
 
 
 class VirtualCamera:
@@ -206,6 +247,9 @@ class VirtualCamera:
             return Gst.FlowReturn.OK
         if not self.reported_input:
             self.reported_input = True
+            if self.cam_mode == "native" and self.cfg["sensor"]:
+                s = self.cfg["sensor"]
+                set_sensor_ctrls(s["DENOISE_SENSOR_NAME_GLOB"], s["DENOISE_SENSOR_NATIVE_CTRLS"])
             caps = sink.get_parent().get_by_name("src").get_static_pad("src").get_current_caps()
             st = caps.get_structure(0) if caps else None
             if st:
@@ -247,6 +291,13 @@ class VirtualCamera:
             self.cam.set_state(Gst.State.NULL)
             self.cam = None
             log("camera stopped")
+            if self.cam_mode == "native" and self.reported_input:
+                self._restore_sensor()
+
+    def _restore_sensor(self):
+        if self.cfg["sensor"]:
+            s = self.cfg["sensor"]
+            set_sensor_ctrls(s["DENOISE_SENSOR_NAME_GLOB"], s["DENOISE_SENSOR_RESTORE_CTRLS"])
 
     def _delayed_stop(self):
         self.stop_timer = None
@@ -293,6 +344,7 @@ class VirtualCamera:
 
     # ---- main --------------------------------------------------------------
     def run(self):
+        self._restore_sensor()                     # in case a previous run crashed
         self.out.set_state(Gst.State.PLAYING)
         self._push_black()                         # first buffer creates the node
         GLib.timeout_add_seconds(1, self._push_black)
@@ -328,6 +380,8 @@ def main():
         if Gst.ElementFactory.find(el) is None:
             sys.exit(f"GStreamer element '{el}' missing (packages: libcamera-gstreamer, pipewire-gstreamer, "
                      "gstreamer1-plugins-bad-free, libva-intel-media-driver)")
+    plugin = Gst.ElementFactory.find("libcamerasrc").get_plugin()
+    log(f"libcamerasrc {plugin.get_version()} from {plugin.get_filename()}")
     cfg = load_config()
     if node_exists(cfg["DENOISE_NODE_NAME"]):
         sys.exit(f"a PipeWire node named {cfg['DENOISE_NODE_NAME']} already exists; "

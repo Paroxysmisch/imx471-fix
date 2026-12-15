@@ -26,6 +26,7 @@ case ${1:-} in
         if [[ -d $LIBCAMERA_PREFIX ]]; then
             rm -rf -- "$LIBCAMERA_PREFIX"
             info "removed $LIBCAMERA_PREFIX"
+            info "if the denoise service is installed, rerun scripts/denoise-install.sh so it uses Fedora's libcamera"
         else
             info "nothing to remove ($LIBCAMERA_PREFIX does not exist)"
         fi
@@ -121,3 +122,4 @@ lib="$LIBCAMERA_PREFIX/lib"
 info "cameras seen by the new build:"
 LD_LIBRARY_PATH="$lib" LIBCAMERA_LOG_LEVELS='*:ERROR' "$LIBCAMERA_PREFIX/bin/cam" --list | sed 's/^/        /'
 info "installed into $LIBCAMERA_PREFIX"
+info "the denoise service picks it up after: scripts/denoise-install.sh"

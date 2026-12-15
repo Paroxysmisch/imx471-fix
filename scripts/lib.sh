@@ -122,6 +122,14 @@ omit_drivers+="$names "
 EOF
 }
 
+# GStreamer registry for processes that use the private libcamera build, so
+# that they do not keep rewriting the default one.
+LIBCAMERA_GST_REGISTRY="${XDG_CACHE_HOME:-$HOME/.cache}/imx471-fix/gstreamer-registry.bin"
+
+libcamera_private_installed() {
+    [[ -f $LIBCAMERA_STAMP ]]
+}
+
 # systemd EnvironmentFile for the denoise service. Values are single-quoted
 # (no escape processing), which keeps the backslash in DENOISE_LIBCAMERA_ID.
 render_denoise_env() {
@@ -130,11 +138,24 @@ render_denoise_env() {
     for k in DENOISE_LIBCAMERA_ID DENOISE_NATIVE_SIZE DENOISE_SOURCE_NODE DENOISE_SHARED_SIZE \
              DENOISE_NODE_NAME DENOISE_NODE_DESCRIPTION DENOISE_WIDTH DENOISE_HEIGHT DENOISE_FPS \
              DENOISE_FORMAT DENOISE_STRENGTH DENOISE_STOP_DELAY; do
-        [[ ${!k} != *\'* ]] || die "$k must not contain a single quote"
-        printf "%s='%s'\n" "$k" "${!k}"
+        env_line "$k" "${!k}"
     done
     # libcamera logs a lot at INFO; keep the journal readable.
-    printf "%s='%s'\n" LIBCAMERA_LOG_LEVELS '*:ERROR'
+    env_line LIBCAMERA_LOG_LEVELS '*:ERROR'
+    if libcamera_private_installed; then
+        echo "# Native input: private libcamera build (scripts/libcamera-build.sh)"
+        env_line LD_LIBRARY_PATH "$LIBCAMERA_PREFIX/lib"
+        env_line GST_PLUGIN_PATH_1_0 "$LIBCAMERA_PREFIX/lib/gstreamer-1.0"
+        env_line GST_REGISTRY_1_0 "$LIBCAMERA_GST_REGISTRY"
+        env_line DENOISE_SENSOR_NAME_GLOB "$SENSOR_NAME_GLOB"
+        env_line DENOISE_SENSOR_NATIVE_CTRLS "digital_gain=$DENOISE_NATIVE_DIGITAL_GAIN"
+        env_line DENOISE_SENSOR_RESTORE_CTRLS "vertical_blanking=$SENSOR_VBLANK,digital_gain=$SENSOR_DIGITAL_GAIN"
+    fi
+}
+
+env_line() {
+    [[ $2 != *\'* ]] || die "$1 must not contain a single quote"
+    printf "%s='%s'\n" "$1" "$2"
 }
 
 render_udev_rule() {

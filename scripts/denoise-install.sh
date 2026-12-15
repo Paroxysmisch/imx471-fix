@@ -10,8 +10,10 @@
 #   ~/.config/imx471-fix/denoise.env              (generated from config.env)
 #   ~/.config/systemd/user/$DENOISE_SERVICE       (from denoise/)
 # Needs the packages libcamera-gstreamer, pipewire-gstreamer,
-# gstreamer1-plugins-bad-free and libva-intel-media-driver. Safe to re-run;
-# re-run after changing DENOISE_* in config.env.
+# gstreamer1-plugins-bad-free and libva-intel-media-driver. If the private
+# libcamera build (scripts/libcamera-build.sh) is installed, the native input
+# uses it. Safe to re-run; re-run after changing DENOISE_* in config.env and
+# after installing or removing the private libcamera build.
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
@@ -40,8 +42,20 @@ require_cmd pw-link pipewire-utils
 require_cmd pw-dump pipewire-utils
 [[ -f $SCRIPT_SRC && -f $UNIT_SRC ]] || die "missing $SCRIPT_SRC or $UNIT_SRC"
 
+require_cmd v4l2-ctl v4l-utils
+
+gst_env=()
+if libcamera_private_installed; then
+    info "native input: private libcamera build in $LIBCAMERA_PREFIX"
+    mkdir -p -- "$(dirname -- "$LIBCAMERA_GST_REGISTRY")"
+    gst_env=(LD_LIBRARY_PATH="$LIBCAMERA_PREFIX/lib" GST_PLUGIN_PATH_1_0="$LIBCAMERA_PREFIX/lib/gstreamer-1.0"
+             GST_REGISTRY_1_0="$LIBCAMERA_GST_REGISTRY")
+else
+    info "native input: Fedora's libcamera (no private build installed)"
+fi
+
 info "checking GStreamer elements"
-python3 - <<'PY' || die "missing GStreamer pieces (see above)"
+env "${gst_env[@]}" PRIVATE_PREFIX="$LIBCAMERA_PREFIX" python3 - <<'PY' || die "missing GStreamer pieces (see above)"
 import sys
 import gi
 gi.require_version("Gst", "1.0")
@@ -53,6 +67,13 @@ need = {"libcamerasrc": "libcamera-gstreamer", "pipewiresrc": "pipewire-gstreame
 missing = [f"{e} (sudo dnf install {p})" for e, p in need.items() if Gst.ElementFactory.find(e) is None]
 for m in missing:
     print("  missing:", m)
+if not missing:
+    import os
+    f = Gst.ElementFactory.find("libcamerasrc").get_plugin().get_filename()
+    print("  libcamerasrc:", f)
+    if os.environ.get("LD_LIBRARY_PATH") and not f.startswith(os.environ["PRIVATE_PREFIX"] + "/"):
+        print("  expected the private build's libcamerasrc")
+        sys.exit(1)
 sys.exit(1 if missing else 0)
 PY
 rpm -q libva-intel-media-driver >/dev/null 2>&1 ||
