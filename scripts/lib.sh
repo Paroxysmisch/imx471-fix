@@ -19,6 +19,12 @@ DKMS_CONF="$PROJECT_ROOT/dkms/dkms.conf"
 DEPMOD_CONF_SRC="$PROJECT_ROOT/dkms/depmod.conf"
 DRACUT_CONF_SRC="$PROJECT_ROOT/dkms/dracut.conf"
 FEDORA_SOURCE_RECORD="$PROJECT_ROOT/src/FEDORA-SOURCE"
+LIBCAMERA_PATCH_DIR="$PROJECT_ROOT/$LIBCAMERA_PATCH_DIR_REL"
+LIBCAMERA_SRC="$PROJECT_ROOT/$LIBCAMERA_SRC_REL"
+LIBCAMERA_BUILD="$PROJECT_ROOT/$LIBCAMERA_BUILD_REL"
+LIBCAMERA_PREFIX="${XDG_DATA_HOME:-$HOME/.local/share}/$LIBCAMERA_PREFIX_SUBDIR"
+# Written into the prefix after a successful install: commit and patch hashes.
+LIBCAMERA_STAMP="$LIBCAMERA_PREFIX/IMX471-FIX-BUILD"
 
 # Line separating our provenance note from the verbatim upstream patch.
 PATCH_NOTE_END="# ==== END OF NOTE: everything below is the unmodified download ===="
