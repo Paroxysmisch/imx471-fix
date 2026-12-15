@@ -170,7 +170,8 @@ scripts/browser-pipewire.sh  make Zen/Firefox profiles use the PipeWire camera (
 scripts/cheese-pw-v4l2.sh  per-user Cheese launcher that runs it under pw-v4l2 (--undo)
 scripts/denoise-install.sh optional GPU-denoised virtual camera, user service (--undo)
 scripts/libcamera-build.sh optional private libcamera master build for it (--force, --undo)
-libcamera/patches/         our libcamera patches, applied with git am (none yet)
+libcamera/patches/         our libcamera patches (GPU denoising), applied with git am
+libcamera/imx471-softisp.yaml  tuning file for the private build (adds Denoise)
 denoise/                   the virtual camera program and its systemd user unit
 scripts/lint.sh            shellcheck everything + generated-file check
 work/                      downloads, extracted trees, builds (git-ignored)
@@ -364,10 +365,17 @@ master as of 2026-12-15, where its TODO lists denoising as "WIP". Two
 upstream proposals for its GPU shader are unmerged: Milan Zamazal's RFC
 "Denoising while debayering" and Róbert Božik's temporal noise reduction.
 This optional user service adds a second camera, **"Front Camera
-(denoised)"**, that apps can choose instead of "Built-in Front Camera":
+(denoised)"**, that apps can choose instead of "Built-in Front Camera".
+How it denoises depends on whether the private libcamera build (next
+section) is installed:
 
 ```
-libcamerasrc (native 1920x1088, RGBA)  -- or, if the camera is busy, the shared PipeWire node
+with the private build (recommended; DENOISE_NATIVE_DENOISER=libcamera):
+libcamerasrc 1280x720 RGBA  (libcamera master + our patches: denoise and scale in its GPU debayer)
+  -> copy to ordinary memory -> pipewiresink "Front Camera (denoised)"
+
+without it, or when the camera is busy (shared PipeWire node, Fedora's 0.7.2):
+libcamerasrc (native 1920x1088, RGBA)  or  pipewiresrc (shared node, 1600x900)
   -> vapostproc: RGBA -> NV12, scale to 1280x720         (Intel GPU, VA-API)
   -> vapostproc denoise=48 -> RGBA                       (Intel GPU, motion-adaptive)
   -> copy to ordinary memory -> pipewiresink "Front Camera (denoised)"
@@ -392,7 +400,8 @@ packages that were already installed here: `pipewire-gstreamer`,
 (strength, size, names) are the `DENOISE_*` values in `config.env`; re-run the
 installer after changing them.
 
-Measured on this laptop (2026-12-12):
+Measured on this laptop (2026-12-12) with Fedora's libcamera and VA-API. For
+the private build, see the next section:
 
 | | real camera | denoised camera |
 |---|---|---|
@@ -429,7 +438,9 @@ How it behaves:
   It's a pipewire-gstreamer quirk that also shows with a bare
   `appsrc ! pipewiresink`.
 
-## Optional: newer libcamera for the denoised camera (fixes the green tint)
+## Optional: newer libcamera with GPU denoising, for the denoised camera
+This fixes the green tint and halves the denoised camera's CPU use.
+
 With Fedora's libcamera 0.7.2 the picture is green and the bright areas burn
 out. Its soft-ISP white balance (grey world) also counts clipped pixels. Those
 have lost their colour, so they pull the gains towards "no correction". Here
@@ -440,9 +451,12 @@ about 30% of the raw green pixels clip under the ceiling lights. The fix,
 `scripts/libcamera-build.sh` builds upstream master at `LIBCAMERA_COMMIT`
 (0.8.0 + 72 commits, including the reworked exposure control), plus any
 patches in `libcamera/patches/`. It installs into
-`~/.local/share/imx471-fix/libcamera` with `libcamera/imx471.yaml` as its
+`~/.local/share/imx471-fix/libcamera` with
+[`libcamera/imx471-softisp.yaml`](libcamera/imx471-softisp.yaml) as its
 tuning file. 0.8 renamed the IPA from `simple` to `softisp`, so the file goes
-in `etc/libcamera/ipa/softisp/` there. Nothing system-wide changes. 0.8
+in `etc/libcamera/ipa/softisp/` there. It's separate from `imx471.yaml`
+because Fedora's 0.7.2 rejects algorithms it doesn't know, such as
+`Denoise`. Nothing system-wide changes. 0.8
 changes the library ABI, and PipeWire's camera plugin is built against 0.7,
 so **only the denoised camera uses it**. "Built-in Front Camera" (and the
 denoised camera's shared fallback) stay on Fedora's 0.7.2.
@@ -464,19 +478,57 @@ input runs, the service sets `digital_gain=256` (`DENOISE_NATIVE_DIGITAL_GAIN`).
 When it stops, and when the service starts, it restores the udev values
 (1528/512) that Fedora's 0.7.2 needs.
 
-Measured on the denoised camera (2026-12-15, same room and lights):
+### Our libcamera patches: denoising in the GPU debayer
+libcamera has no noise reduction, so the private build adds it
+([`libcamera/patches/`](libcamera/patches/), authored here, not upstream):
 
-| | Fedora 0.7.2 | master cc00c969 |
-|---|---|---|
-| mid-tone G/R, G/B (1.00 = neutral) | 1.17, 1.69 | 1.01, 1.01 |
-| pixels clipped to white | 27% | 8% |
-| CPU while in use | 23% of a core | 23% of a core |
+1. **debayer_egl: spatio-temporal denoising.** With denoising on, a frame
+   takes three GPU passes instead of one:
+   - The frame is debayered 1:1 into a texture.
+   - It's denoised into one of two history textures, reading the other as
+     the previous output. This uses a 3×3 bilateral luma filter and an
+     edge-aware 9×9 chroma filter. It also blends in earlier frames where
+     nothing moved, and uses the new frame where the local brightness or
+     colour changed by more than noise can explain, so movement leaves no
+     trails.
+   - It's scaled into the output buffer.
+2. **ipa softisp: a `Denoise` algorithm.** It sets the strength from the
+   tuning file (`sigma`, `temporal`, `spatialLuma`, `spatialChroma`) and
+   scales `sigma` with the square root of the sensor gain.
+
+With the private build installed, the service asks `libcamerasrc` for
+1280×720 directly and skips VA-API. VA-API is still used for the shared
+fallback, which comes from Fedora's 0.7.2.
+
+To change a patch, edit `work/libcamera-src` (the build leaves it at the
+patched commits), commit, then export the patches again (see
+`libcamera/patches/README.md`).
+
+Measured on the denoised camera (2026-12-15, same room and lights; noise in
+8-bit units, median frame-to-frame σ):
+
+| | Fedora 0.7.2 + VA-API | master cc00c969, no patches | master + our patches |
+|---|---|---|---|
+| mid-tone G/R, G/B (1.00 = neutral) | 1.17, 1.69 | 1.01, 1.01 | 1.01, 1.03 |
+| pixels clipped to white | 27% | 8% | 8% |
+| luma noise / colour (B−G) noise | (1.08 / 5.8 on 12-12) | 0.99 / 4.28 (no denoising) | 0.24 / 0.45 |
+| CPU while in use | 23% of a core | 23% of a core (+ VA-API) | 11% of a core |
+| row/column line artefacts at 1280×720, 1600×900, 1920×1080 | yes, unless native size | none | none |
+
+The middle column's noise was measured with `cam` at 1920×1088 without
+denoising; the others on the node at 1280×720.
 
 The colour matrix in `imx471.yaml` roughly doubles whatever cast 0.7.2
 leaves (G/B 1.31 without it, 1.64 with it). With master the cast is gone
 either way, so the matrix stays as it is.
 
 ## Known issue: two thin horizontal lines (libcamera, not fixed here)
+**Fedora's 0.7.2 only.** libcamera master at `LIBCAMERA_COMMIT` passes
+`scripts/gpu-lines-test.sh` at 1280×720, 1600×900 and 1920×1080, with and
+without our denoising patches. On 2026-12-15, with the same Mesa
+(26.2.8), 0.7.2 still failed. None of the three fixes listed below is in
+master, and I haven't bisected which change removed the lines.
+
 After the driver fix, two faint, fixed, bluish horizontal lines may remain
 across the picture, at about 22% and 67% of the height in the Camera app.
 Diagnosed on 2026-12-11:
