@@ -81,7 +81,11 @@ algorithms:
             ]
   # END LSC
   - Adjust:
+  # Mean-luminance exposure target (libipa default 0.16). The soft ISP meters
+  # the whole frame, so bright ceiling lights pulled faces dark; 0.30 trades
+  # more clipped ceiling (11% -> 23% of the frame here) for faces (61 -> 84).
   - Agc:
+      relativeLuminanceTarget: [ 0, 0.30 ]
   # GPU spatio-temporal denoising (libcamera/patches/). sigma: output luma
   # noise at unity gain in 8-bit units; temporal: weight of the new frame in
   # static areas (1.0 = off); spatial*: 0..1.

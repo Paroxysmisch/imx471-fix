@@ -3,7 +3,10 @@
 # and write the soft ISP's LSC table into LIBCAMERA_TUNING_FILE_REL. Only the
 # private libcamera build (scripts/libcamera-build.sh) supports LSC.
 #
-# Usage: scripts/lsc-calibrate.sh
+# Usage: scripts/lsc-calibrate.sh           capture a flat field and fit
+#        scripts/lsc-calibrate.sh --refit   fit again from the last capture
+#                                           (work/lsc-flat.npz), e.g. after
+#                                           changing LSC_LUMA_STRENGTH
 #
 # Before running, make the camera see an even white field: hold 3-4 layers of
 # plain white printer paper flat against the lens, and tilt the lid so the
@@ -21,10 +24,17 @@ require_non_root
 require_cmd v4l2-ctl v4l-utils
 require_cmd python3 python3
 python3 -c 'import numpy, yaml' 2>/dev/null || die "python3 numpy/yaml missing (sudo dnf install python3-numpy python3-pyyaml)"
-libcamera_private_installed || die "the private libcamera build is not installed; run scripts/libcamera-build.sh"
-[[ $# -eq 0 ]] || die "usage: $0"
-
 FIT="$PROJECT_ROOT/scripts/lsc_fit.py"
+SAVED="$WORK_DIR/lsc-flat.npz"
+
+if [[ ${1:-} == --refit ]]; then
+    [[ -f $SAVED ]] || die "no saved flat field ($SAVED); run without --refit first"
+    python3 "$FIT" refit "$SAVED" "$LSC_LUMA_STRENGTH" "$LSC_CT" "$LIBCAMERA_TUNING_FILE"
+    info "now run scripts/libcamera-build.sh to install it"
+    exit 0
+fi
+[[ $# -eq 0 ]] || die "usage: $0 [--refit]"
+libcamera_private_installed || die "the private libcamera build is not installed; run scripts/libcamera-build.sh"
 cam() { LD_LIBRARY_PATH="$LIBCAMERA_PREFIX/lib" LIBCAMERA_LOG_LEVELS='*:ERROR' "$LIBCAMERA_PREFIX/bin/cam" "$@"; }
 
 dev=$(find_sensor_subdev) || die "IMX471 sensor subdevice not found"
@@ -83,5 +93,6 @@ done
 
 info "capturing the flat field (keep still)"
 capture 24
-python3 "$FIT" fit "$TMP" "$width" "$height" "$order" "$black" "$LSC_LUMA_STRENGTH" "$LSC_CT" "$LIBCAMERA_TUNING_FILE"
+mkdir -p -- "$WORK_DIR"
+python3 "$FIT" fit "$TMP" "$width" "$height" "$order" "$black" "$LSC_LUMA_STRENGTH" "$LSC_CT" "$LIBCAMERA_TUNING_FILE" "$SAVED"
 info "now run scripts/libcamera-build.sh to install it (then restart the denoise service if it's streaming)"

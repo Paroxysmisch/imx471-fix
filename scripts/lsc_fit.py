@@ -6,10 +6,13 @@
       Print the 99.5th percentile of the green raw values, as a fraction of
       the range above black (used to pick the exposure).
 
-  lsc_fit.py fit <dir> <W> <H> <order> <black> <luma_strength> <ct> <tuning.yaml>
-      Average the raw flat-field frames, fit a smooth surface per colour,
-      compute the soft ISP's 17x17 LSC table and write it into the tuning file
-      between the BEGIN/END LSC markers.
+  lsc_fit.py fit <dir> <W> <H> <order> <black> <luma_strength> <ct> <tuning.yaml> <save.npz>
+      Average the raw flat-field frames (and save the average to <save.npz>),
+      fit a smooth surface per colour, compute the soft ISP's 17x17 LSC table
+      and write it into the tuning file between the BEGIN/END LSC markers.
+
+  lsc_fit.py refit <save.npz> <luma_strength> <ct> <tuning.yaml>
+      The same from a saved average, without capturing again.
 
 Raw frames are <dir>/f-*.bin, 16-bit little-endian Bayer (10 significant
 bits), any stride. The table is sampled where libcamera's GPU debayer reads
@@ -17,7 +20,9 @@ it: a 17x17 texture with linear filtering over the image, so cell (i, j) sits
 at ((i + 0.5) / 17 * W, (j + 0.5) / 17 * H). Gains are relative to the image
 centre, in UQ2.6 (64 = 1.0). Colour shading is corrected fully; the overall
 brightness falloff by <luma_strength> (0..1), as full correction raises the
-noise in the corners.
+noise in the corners. Where a cell needs more than the format's maximum gain
+(3.98), all three channels are scaled down together, keeping the colour
+correction and capping only the brightness correction.
 """
 
 import glob
@@ -89,8 +94,20 @@ def fit_surface(plane, deg=6, block=8):
 
 def fit(args):
     d, w, h, order, black = args[0], int(args[1]), int(args[2]), args[3], float(args[4])
-    strength, ct, tuning = float(args[5]), int(args[6]), args[7]
     img, n = load(d, w, h, skip=4)
+    np.savez_compressed(args[8], img=img.astype(np.float32), order=order, black=black, n=n)
+    print(f"  saved the averaged flat field to {args[8]}")
+    make_table(img, order, black, n, float(args[5]), int(args[6]), args[7])
+
+
+def refit(args):
+    z = np.load(args[0])
+    make_table(z["img"].astype(np.float64), str(z["order"]), float(z["black"]), int(z["n"]),
+               float(args[1]), int(args[2]), args[3])
+
+
+def make_table(img, order, black, n, strength, ct, tuning):
+    h, w = img.shape
     img = img - black
     white = 2 ** BITS - 1 - black
     r, g1, g2, b = planes(img, order)
@@ -120,7 +137,12 @@ def fit(args):
     # Overall falloff from green; colour shading = ratio to green
     g_luma = gains["g"]
     g_target = 1.0 + strength * (g_luma - 1.0)
-    table = {k: np.clip(np.round(v / g_luma * g_target * 64), 0, 255).astype(int) for k, v in gains.items()}
+    gains = {k: v / g_luma * g_target for k, v in gains.items()}
+    peak = np.maximum.reduce(list(gains.values()))
+    limit = 255 / 64
+    capped = int(np.sum(peak > limit))
+    scale = np.minimum(1.0, limit / peak)
+    table = {k: np.clip(np.round(v * scale * 64), 0, 255).astype(int) for k, v in gains.items()}
 
     print(f"  {n} frames averaged; fit residual (paper/lighting unevenness): "
           + ", ".join(f"{k} {v * 100:.1f}%" for k, v in rmss.items()))
@@ -130,6 +152,7 @@ def fit(args):
     for k in ("r", "b"):
         rel = np.mean([vals[k][j, i] / vals["g"][j, i] for j, i in corner])
         print(f"  corner {k}/g vs centre: {rel * 100:.0f}%")
+    print(f"  {capped} of {GRID * GRID} cells need more than x{limit:.2f}; capped (colour kept)")
     print(f"  gains applied, centre -> corners: g x{np.mean([table['g'][j, i] for j, i in corner]) / 64:.2f}, "
           f"max {max(t.max() for t in table.values()) / 64:.2f}")
 
@@ -156,9 +179,10 @@ def fit(args):
 
 
 def main():
-    if len(sys.argv) < 2 or sys.argv[1] not in ("level", "fit"):
+    modes = {"level": level, "fit": fit, "refit": refit}
+    if len(sys.argv) < 2 or sys.argv[1] not in modes:
         sys.exit(__doc__)
-    (level if sys.argv[1] == "level" else fit)(sys.argv[2:])
+    modes[sys.argv[1]](sys.argv[2:])
 
 
 if __name__ == "__main__":
